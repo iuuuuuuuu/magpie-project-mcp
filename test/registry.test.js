@@ -7,7 +7,7 @@ import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt';
 import { defineTool, ToolsService } from '@deepseek-ai/dsh-tools';
 import { NativeToolRegistry, ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import * as bridge from '../index.js';
-import { httpRouter, project, until, writeConfig, writeServers } from './support.mjs';
+import { holdConfigReads, httpRouter, project, readStatus, until, writeConfig, writeServers } from './support.mjs';
 
 const loader = 'mcp__example__load_tools';
 const prior = 'mcp__example__prior';
@@ -176,10 +176,15 @@ test('synchronous agent exit during loader restoration removes the late registra
   await unmount();
 });
 
-test('exiting when the first loader appears does not subscribe to the next server', async t => {
-  const { ctx, router, agent, peer, mount, invoke, detach } = await setup(t);
+function statusReader(ctx) {
   let route;
   ctx.provide('webServer', { register(handler) { route = handler; return () => { route = null; }; } });
+  return query => readStatus(route, query);
+}
+
+test('exiting when the first loader appears does not subscribe to the next server', async t => {
+  const { ctx, router, agent, peer, mount, invoke, detach } = await setup(t);
+  const read = statusReader(ctx);
   const unmount = await mount();
   assert.equal((await invoke(loader, { tools: ['prior'] }, peer)).isError, false);
   const dir = project(t);
@@ -192,15 +197,42 @@ test('exiting when the first loader appears does not subscribe to the next serve
   agent.session.header.cwd = dir;
   ctx.emit('session/event', agent.session, { type: 'workspace-root/change' });
   await until(() => !ctx.agents.get(agent.id), 'agent exit during first registration');
-  let status;
-  await route.handler({ method: 'GET', url: route.path, socket: { remoteAddress: '127.0.0.1' } }, {
-    writeHead(code) { assert.equal(code, 200); }, end(body) { status = JSON.parse(body); },
-  });
+  const status = await read();
   assert.deepEqual(status.sessions.map(s => s.sessionId), [peer.id]);
   assert.equal(status.pools, 1);
   assert.deepEqual(agent.ctx.fiber.getEffects(), []);
   assert.equal((await invoke(prior, {}, peer)).value.content[0].text, 'prior');
   assert.equal(router.starts, 1);
   assert.deepEqual(router.calls, ['prior']);
+  await unmount();
+});
+
+test('the initial status request of an entered agent cannot refresh another project', async t => {
+  const { ctx, router, agent, mount, invoke } = await setup(t);
+  const status = statusReader(ctx);
+  const unmount = await mount();
+  assert.equal((await invoke(loader, { tools: ['prior'] })).isError, false);
+  const dir = project(t), shared = agent.session.header.cwd;
+  writeServers(dir, {});
+  const session = { id: 'entering', header: { cwd: dir } };
+  const next = { id: session.id, session };
+  next.ctx = createScope(ctx, next).ctx;
+  t.after(ctx.agents.enter(next));
+  const io = holdConfigReads(t, dir);
+  const request = status(`?sessionId=${next.id}&retryFailed=1`);
+  try {
+    await io.wait(0);
+    session.header.cwd = shared;
+    ctx.emit('session/event', session, { type: 'workspace-root/change' });
+  } finally {
+    await io.finish([request]);
+  }
+  const [selected] = (await request).sessions;
+  assert.equal(selected.cwd, shared);
+  assert.equal(selected.servers[0].sharedSubscribers, 3);
+  await ctx.agents.announce(next, 'resume');
+  assert.equal(router.lists, 1);
+  assert.equal(router.starts, 1);
+  assert.deepEqual(router.calls, []);
   await unmount();
 });

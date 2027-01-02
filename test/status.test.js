@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { httpRouter, mount, project, statusClient, writeConfig } from './support.mjs';
+import fs from 'node:fs';
+import { config, holdConfigReads, httpRouter, mount, project, statusClient, writeConfig } from './support.mjs';
 
 async function source(t, label, count = 48) {
   const dir = project(t);
@@ -87,6 +88,16 @@ test('compact status isolates same-named pools and leaves empty, scoped and summ
 
   const compact = await app.status('?compact=1');
   assert.deepEqual(compact.connections, { connected: 3, sleeping: 0 });
+  for (const result of [full, compact, summary]) {
+    assert.deepEqual(result.sessions.map(s => s.sessionId), ['0', '1', '2', '3', '4', '5']);
+  }
+  for (const { sessions } of [full, compact]) {
+    for (const { servers } of sessions.slice(4)) {
+      assert.equal(servers.length, 1);
+      assert.deepEqual(servers[0].tools, []);
+      assert.ok(!('catalogIndex' in servers[0]) && !('loadedNames' in servers[0]));
+    }
+  }
   assert.deepEqual(compact.sessions.slice(4), full.sessions.slice(4));
   assert.ok(Array.isArray(compact.catalogs));
   assert.equal(compact.catalogs.length, 2);
@@ -133,4 +144,134 @@ test('fetchStatus requests compact all-session details and restores the full res
     [{ compact: '1' }, 1], [{ sessionId: '0' }, 0], [{ summary: '1' }, 0],
     [{ sessionId: '1', summary: '1' }, 0], [{ retryFailed: '1', compact: '1' }, 1], [{ compact: '1' }, 0],
   ]);
+});
+
+for (const switchTo of ['agent', 'workspace', 'manual refresh']) {
+  test(`a late cold directory cannot undo a newer ${switchTo}`, async t => {
+    const a = await source(t, 'old', 1), b = await source(t, 'new', 1);
+    const started = Promise.withResolvers(), resume = Promise.withResolvers();
+    let cwd = a.dir, reads = 0, releases = 0;
+    const app = mount(t, [], {}, {
+      sessionQuery: { async observeSession(id) {
+        const data = { cwd };
+        if (++reads === 1) {
+          started.resolve();
+          await resume.promise;
+        }
+        return { data, [Symbol.dispose]() { releases++; } };
+      } },
+      sessionProjections: { getProjections: data => ({ values: { workingDirectory: data.cwd } }) },
+    });
+    t.after(() => resume.resolve());
+    const query = '?sessionId=shared';
+    const first = app.status(query);
+    await started.promise;
+    cwd = b.dir;
+    const live = switchTo === 'agent';
+    if (switchTo === 'manual refresh') {
+      assert.equal((await app.status(query + '&retryFailed=1')).sessions[0].cwd, b.dir);
+    } else {
+      app.events['session/event']({ id: 'shared' }, { type: 'workspace-root/change' });
+      if (live) {
+        await app.join('shared', cwd);
+        await app.wait('connected', 'shared');
+      }
+    }
+    resume.resolve();
+    const [latest] = (await first).sessions;
+    assert.equal(latest.cwd, b.dir);
+    assert.equal(latest.preview, live ? undefined : true);
+    assert.equal(latest.servers[0].status, live ? 'connected' : 'inactive');
+    if (live) app.events['agent/disposed']({ agent: { id: 'shared' } });
+    const after = await app.status(query);
+    assert.equal(after.sessions[0].cwd, b.dir);
+    assert.equal(after.sessions[0].preview, true);
+    assert.equal(after.pools, 0);
+    assert.deepEqual([reads, releases], [2, 2]);
+    assert.deepEqual([a.router.starts, b.router.starts], [0, live ? 1 : 0]);
+    assert.deepEqual([a.router.calls, b.router.calls], [[], []]);
+  });
+}
+
+for (const broken of [false, true]) {
+  test(`a late ${broken ? 'broken' : 'valid'} cold config read cannot undo a workspace switch`, async t => {
+    const a = await source(t, 'old', 1), b = await source(t, 'new', 1);
+    if (broken) fs.writeFileSync(config(a.dir), '{');
+    const released = [];
+    let cwd = a.dir;
+    const app = mount(t, [], {}, {
+      sessionQuery: { async observeSession() {
+        const data = { cwd };
+        return { data, [Symbol.dispose]() { released.push(data.cwd); } };
+      } },
+      sessionProjections: { getProjections: data => ({ values: { workingDirectory: data.cwd } }) },
+    });
+    // Hold real bytes after directory resolution, before either parsing outcome.
+    const io = holdConfigReads(t, a.dir);
+    const query = '?sessionId=shared', first = app.status(query);
+    let newer, late;
+    try {
+      assert.equal(await Promise.race([io.wait(0).then(() => true), first]), true, 'expected to read the old config');
+      assert.deepEqual(released, [a.dir]);
+      cwd = b.dir;
+      app.events['session/event']({ id: 'shared' }, { type: 'workspace-root/change' });
+      newer = await app.status(query);
+    } finally {
+      await io.finish([first]);
+      late = await first;
+    }
+    assert.deepEqual(io.reads, [config(a.dir)]);
+    for (const result of [newer, late, await app.status(query)]) {
+      assert.equal(result.ok, true, result.code);
+      assert.equal(result.pools, 0);
+      const [session] = result.sessions;
+      assert.equal(session.preview, true);
+      assert.equal(session.configError, undefined);
+      assert.equal(session.cwd, b.dir);
+      assert.deepEqual(session.servers.map(s => [s.sourceFile, s.status]), [[config(b.dir), 'inactive']]);
+    }
+    for (const { router } of [a, b]) {
+      assert.equal(router.starts, 0);
+      assert.equal(router.lists, 0);
+      assert.deepEqual(router.calls, []);
+    }
+  });
+}
+
+test('a manual preview cannot re-list an active pool joined before the preview returns', async t => {
+  const dir = project(t);
+  const router = await httpRouter(t, { list: n => ({
+    result: { tools: n === 1 ? [{ name: 'echo', inputSchema: { type: 'object' } }] : [] },
+  }) });
+  writeConfig(dir, { url: router.url });
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const app = mount(t, [dir], {}, {
+    sessionPersistence: { async stat() {
+      started.resolve();
+      await resume.promise;
+      return { header: { cwd: dir } };
+    } },
+  });
+  t.after(() => resume.resolve());
+  await app.wait('connected');
+  const tools = app.agents[0].definitions;
+  await tools.get('mcp__example__load_tools').execute({ tools: ['echo'] }, {});
+  const selected = tools.get('mcp__example__echo');
+  assert.ok(selected);
+  const refresh = () => app.status('?sessionId=cold&retryFailed=1');
+  const preview = refresh();
+  await started.promise;
+  await app.join('cold', dir);
+  resume.resolve();
+  const [active] = (await preview).sessions;
+  assert.equal(active.preview, undefined);
+  assert.equal(active.servers[0].sharedSubscribers, 2);
+  assert.equal(router.lists, 1);
+  assert.equal(tools.get('mcp__example__echo'), selected);
+  // Only a new refresh of the live session can adopt the changed catalog.
+  await refresh();
+  assert.equal(router.lists, 2);
+  assert.ok(!tools.has('mcp__example__echo'));
+  assert.equal(router.starts, 1);
+  assert.deepEqual(router.calls, []);
 });

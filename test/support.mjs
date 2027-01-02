@@ -55,6 +55,47 @@ export function project(t) {
   return dir;
 }
 
+// Pause after reading the actual bytes, ahead of parsing or publishing a scan.
+export function holdConfigReads(t, ...dirs) {
+  const files = dirs.map(config), reads = [];
+  const gates = files.map(() => ({ read: Promise.withResolvers(), resume: Promise.withResolvers() }));
+  const { readFile } = fs.promises;
+  t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
+    const text = await readFile(file, ...args);
+    if (!files.includes(file)) return text;
+    const gate = gates[reads.length];
+    reads.push(file);
+    if (gate) {
+      gate.read.resolve(file);
+      await gate.resume.promise;
+    }
+    return text;
+  });
+  const timeout = Promise.withResolvers();
+  const timer = setTimeout(() => timeout.reject(new Error('Missing project configuration read')), 8000);
+  return {
+    reads,
+    async wait(i) {
+      assert.equal(await Promise.race([gates[i].read.promise, timeout.promise]), files[i]);
+    },
+    resume(i) { gates[i].resume.resolve(); },
+    async finish(requests) {
+      clearTimeout(timer);
+      for (const gate of gates) gate.resume.resolve();
+      await Promise.allSettled(requests);
+    },
+  };
+}
+
+export async function readStatus(route, query = '', method = 'GET') {
+  let body;
+  await route.handler({ method, socket: { remoteAddress: '127.0.0.1' }, url: route.path + query }, {
+    writeHead(code) { assert.equal(code, 200); return this; },
+    end(value) { if (value) body = JSON.parse(value); },
+  });
+  return body;
+}
+
 function session(id, cwd, effect, onScan = () => {}) {
   const definitions = new Map();
   const tools = {
@@ -101,14 +142,7 @@ export function mount(t, dirs, options = {}, extraServices = {}) {
   };
   apply(ctx, { watchDebounceMs: 50, ...options });
   const dispose = (i) => events['agent/disposed']({ agent: agents[i] });
-  async function status(query = '', method = 'GET') {
-    let body;
-    await route.handler({ method, socket: { remoteAddress: '127.0.0.1' }, url: route.path + query }, {
-      writeHead(code) { assert.equal(code, 200); return this; },
-      end(value) { if (value) body = JSON.parse(value); },
-    });
-    return body;
-  }
+  const status = (query, method) => readStatus(route, query, method);
   const server = async (id = 0) => (await status(`?sessionId=${id}`)).sessions[0]?.servers[0];
   const wait = (state, id = 0) => until(async () => {
     const current = await server(id);
@@ -116,7 +150,7 @@ export function mount(t, dirs, options = {}, extraServices = {}) {
   }, `${id}: ${state}`);
   t.after(() => { for (const cleanup of cleanups.reverse()) cleanup(); });
   const join = (id, cwd) => events['agent/created']({ agent: session(id, cwd, effect) });
-  return { status, server, wait, dispose, agents, warnings, scans: () => scans, released, join, services, events };
+  return { route, status, server, wait, dispose, agents, warnings, scans: () => scans, released, join, services, events };
 }
 
 // Execute the distributed fetch function against the real registered route.

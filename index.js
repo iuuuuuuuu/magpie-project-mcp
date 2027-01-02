@@ -1046,17 +1046,18 @@ export function apply(ctx, rawConfig = {}) {
     return (working?.get ? working.get(session) : session?.header?.cwd) ?? '';
   }
 
-  function updateDirectory(state, ready) {
-    const dir = currentDirectory(state.agent.session);
-    if (dir === state.startDir) return;
+  function updateDirectory(state, ready, dir = currentDirectory(state.agent.session)) {
+    if (dir === state.visit.dir) return state.visit;
+    // Several visits can share one queued scan. Publish the new identity
+    // before unregistering tools, whose notifications can change it again.
+    const visit = state.visit = { dir, ready };
     // Never leave project A's tools callable while discovering B or a remote host.
     releaseWatchers(state);
     for (const [name, entry] of state.servers) detachSessionEntry(state, name, entry);
     state.invalid = new Map();
     state.sources = new Map();
     state.configError = false;
-    state.startDir = dir;
-    state.ready = ready;
+    return visit;
   }
 
   async function readSource(file) {
@@ -1155,18 +1156,17 @@ export function apply(ctx, rawConfig = {}) {
     for (const state of batch) {
       if (disposed || state.disposed) continue;
       try {
-        updateDirectory(state, round);
-        if (!byCwd.has(state.startDir)) byCwd.set(state.startDir, new Map());
-        byCwd.get(state.startDir).set(state, state.ready);
+        const visit = updateDirectory(state, round);
+        if (state.disposed || state.visit !== visit) continue;
+        if (!byCwd.has(visit.dir)) byCwd.set(visit.dir, new Map());
+        byCwd.get(visit.dir).set(state, visit);
       } catch (err) {
         state.configError = true;
         safeWarn(`magpie-project-mcp: cannot resolve project directory (${err.code || err.name})`);
       }
     }
     await Promise.all([...byCwd].map(async ([startDir, visits]) => {
-      // The first scan of a visit also identifies it. A -> B -> A may restore
-      // the path while an obsolete read of A is still in flight.
-      const current = state => !disposed && !state.disposed && visits.get(state) === state.ready;
+      const current = state => !disposed && !state.disposed && visits.get(state) === state.visit;
       const sessions = [...visits.keys()];
       let result;
       try {
@@ -1252,7 +1252,7 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   function reconcileOnce(state, { desired, invalid }) {
-    const visit = state.ready;
+    const visit = state.visit;
     // Read-only after parsing; disposing one subscriber must not mutate the shared map.
     state.invalid = invalid;
 
@@ -1266,7 +1266,7 @@ export function apply(ctx, rawConfig = {}) {
 
     // Attach new servers to the project's shared pool (creating the pool if needed).
     for (const [name, d] of desired) {
-      if (state.disposed || state.ready !== visit) return;
+      if (state.disposed || state.visit !== visit) return;
       let entry = state.servers.get(name);
       if (!entry) {
         let pool = pools.get(d.key);
@@ -1487,7 +1487,7 @@ export function apply(ctx, rawConfig = {}) {
     servers.sort((a, b) => a.serverName.localeCompare(b.serverName));
     return {
       ...base,
-      cwd: state.startDir,
+      cwd: state.visit.dir,
       sourceFiles: [...new Set(servers.map((s) => s.sourceFile).filter(Boolean))],
       servers,
     };
@@ -1498,13 +1498,23 @@ export function apply(ctx, rawConfig = {}) {
   // ---------------------------------------------------------------------------
 
   const sessionCwdCache = new Map();
+  const pendingPreviews = new Set();
 
-  async function readColdDirectory(sid) {
+  function invalidatePreview(sid) {
+    sessionCwdCache.delete(sid);
+    for (const request of pendingPreviews) {
+      if (request.sid === sid) request.preview.abort();
+    }
+  }
+
+  async function readColdDirectory(sid, signal) {
     const query = ctx.get('sessionQuery');
     const projections = ctx.get('sessionProjections');
     if (query?.observeSession && projections?.getProjections) {
-      const view = await query.observeSession(sid, { projectionMode: 'none' });
+      const view = await query.observeSession(sid, { projectionMode: 'none', signal });
       try {
+        // A late lease is still ours to dispose, but not to project.
+        signal.throwIfAborted();
         const snapshot = projections.getProjections(view.data, ['workingDirectory', 'workingDirectoryHost']);
         if (snapshot.error) throw snapshot.error;
         const { workingDirectory, workingDirectoryHost } = snapshot.values;
@@ -1514,16 +1524,17 @@ export function apply(ctx, rawConfig = {}) {
         view[Symbol.dispose]();
       }
     }
-    return (await ctx.get('sessionPersistence')?.stat?.(sid))?.header?.cwd ?? '';
+    return (await ctx.get('sessionPersistence')?.stat?.(sid, { signal }))?.header?.cwd ?? '';
   }
 
-  async function resolveCwdForSession(sid, refresh) {
+  async function resolveCwdForSession(sid, signal) {
     const session = ctx.get('sessions')?.get?.(sid);
     if (session) return currentDirectory(session);
     const cached = sessionCwdCache.get(sid);
-    if (!refresh && cached && Date.now() - cached.at < 60000) return cached.cwd;
-    const cwd = await withTimeoutReject(readColdDirectory(sid), 4000, 'session lookup timed out');
-    if (!disposed) sessionCwdCache.set(sid, { cwd, at: Date.now() });
+    if (cached && Date.now() - cached.at < 60000) return cached.cwd;
+    const cwd = await withTimeoutReject(readColdDirectory(sid, signal), 4000, 'session lookup timed out');
+    signal.throwIfAborted();
+    sessionCwdCache.set(sid, { cwd, at: Date.now() });
     return cwd;
   }
 
@@ -1542,35 +1553,85 @@ export function apply(ctx, rawConfig = {}) {
         registrations: new Map(),
       });
     }
-    return { id: sid, startDir: cwd, agent: null, servers: serversMap, invalid, configError };
+    return { id: sid, visit: { dir: cwd }, agent: null, servers: serversMap, invalid, configError };
   }
 
-  // A workspace switch replaces ready. An unrelated queued rescan does not.
+  // Await the first scan of each visit, not unrelated queued rescans.
   async function waitForWorkspaces(selected) {
     let ready;
     do {
-      ready = selected.map(state => state.ready);
+      ready = selected.map(state => state.visit.ready);
       await Promise.all(new Set(ready));
-    } while (selected.some((state, i) => !state.disposed && state.ready !== ready[i]));
+    } while (selected.some((state, i) => !state.disposed && state.visit.ready !== ready[i]));
   }
 
-  async function stateForSessionId(sid, refresh) {
+  async function lookupSession(request, refresh) {
+    const { sid } = request;
+    if (refresh) invalidatePreview(sid);
     if (!states.has(sid)) {
       const agent = ctx.get('agents')?.get?.(sid);
-      if (agent?.ctx) await ensureAgent(agent);
+      // Capture the visit before waiting for its initial scan, even if the
+      // agent is already visible in the registry but not yet announced.
+      if (agent?.ctx) ensureAgent(agent);
     }
-    const state = states.get(sid);
-    if (state) {
-      if (refresh) {
-        const dir = currentDirectory(state.agent.session);
-        // Reconcile the same working directory together, but retry only the selected pools.
-        await requestScan([...states.values()].filter(s => s === state || (dir && s.startDir === dir)));
+    while (!disposed && !request.closed) {
+      const state = states.get(sid);
+      if (state) {
+        let target;
+        if (refresh) {
+          const dir = currentDirectory(state.agent.session);
+          const scan = requestScan([...states.values()].filter(s => s === state || (dir && s.visit.dir === dir)));
+          // Honor a move before the click, even if the host missed the event.
+          target = updateDirectory(state, scan, dir);
+          await scan;
+        }
+        await waitForWorkspaces([state]);
+        if (!state.disposed) return { selected: [state], refresh: target === state.visit };
+      } else {
+        // A new workspace, agent or explicit refresh supersedes both the
+        // directory observation and any file read based on that observation.
+        request.preview = new AbortController();
+        pendingPreviews.add(request);
+        const { signal } = request.preview;
+        try {
+          const cwd = await resolveCwdForSession(sid, signal);
+          signal.throwIfAborted();
+          const preview = await buildPreviewState(sid, cwd);
+          if (!signal.aborted) return { selected: [preview], refresh: false };
+        } catch (err) {
+          if (!signal.aborted) throw err;
+        }
       }
-      await waitForWorkspaces([state]);
-      if (!state.disposed) return state;
+      // The reply follows the latest session, but an earlier preview must not
+      // invalidate its cache, retry connections or refresh its shared catalog.
+      refresh = false;
     }
-    const cwd = await resolveCwdForSession(sid, refresh);
-    return buildPreviewState(sid, cwd);
+    throw new Error('session lookup cancelled');
+  }
+
+  async function selectSessions(sid, refresh, res) {
+    if (!sid) {
+      if (refresh) await requestScan(states.values());
+      else await scanTask;
+      const selected = [...states.values()].filter(s => !s.disposed);
+      await waitForWorkspaces(selected);
+      return { selected, refresh };
+    }
+    const request = { sid, closed: false };
+    const cancel = () => {
+      request.closed = true;
+      request.preview?.abort();
+    };
+    res.once?.('close', cancel);
+    try {
+      return await withTimeoutReject(lookupSession(request, refresh), 12000, 'session lookup timed out');
+    } catch (err) {
+      cancel();
+      throw err;
+    } finally {
+      res.off?.('close', cancel);
+      pendingPreviews.delete(request);
+    }
   }
 
   function registerStatusRoute(inner) {
@@ -1599,16 +1660,8 @@ export function apply(ctx, rawConfig = {}) {
           const url = new URL(req.url || '/', 'http://127.0.0.1');
           const sid = url.searchParams.get('sessionId');
           const summaryOnly = url.searchParams.get('summary') === '1';
-          const refresh = url.searchParams.get('retryFailed') === '1';
-          if (!sid) {
-            if (refresh) await requestScan(states.values());
-            else await scanTask;
-          }
-          const selected = sid
-            ? [await withTimeoutReject(stateForSessionId(sid, refresh), 12000, 'session lookup timed out')]
-            : [...states.values()].filter((s) => !s.disposed);
-          if (!sid) await waitForWorkspaces(selected);
-          if (refresh && (!sid || selected[0].agent)) {
+          const { selected, refresh } = await selectSessions(sid, url.searchParams.get('retryFailed') === '1', res);
+          if (refresh) {
             const scope = sid ? [...selected[0].servers.values()].map(entry => entry.pool) : pools.values();
             await refreshPools(scope);
             await waitForWorkspaces(selected);
@@ -1632,11 +1685,12 @@ export function apply(ctx, rawConfig = {}) {
   function ensureAgent(agent) {
     if (disposed || !agent || !agent.ctx) return;
     const id = String(agent.id);
-    if (states.has(id)) return states.get(id).ready;
+    if (states.has(id)) return states.get(id).visit.ready;
+    invalidatePreview(id);
     const state = {
       id,
       agent,
-      startDir: '',
+      visit: { dir: '', ready: null },
       sources: new Map(),
       servers: new Map(),
       invalid: new Map(),
@@ -1648,13 +1702,14 @@ export function apply(ctx, rawConfig = {}) {
     states.set(id, state);
 
     state.releaseSession = agent.ctx.effect(() => () => cleanupAgent(state), 'magpie-project-mcp:session');
-    state.ready = requestScan([state]);
-    return state.ready;
+    state.visit.ready = requestScan([state]);
+    return state.visit.ready;
   }
 
   function cleanupAgent(state) {
     if (state.disposed) return;
     state.disposed = true;
+    invalidatePreview(state.id);
     state.releaseSession();
     pendingAgents.delete(state);
     releaseWatchers(state);
@@ -1677,6 +1732,8 @@ export function apply(ctx, rawConfig = {}) {
       closePoolConnection(pool).catch(() => {});
     }
     pools.clear();
+    for (const request of pendingPreviews) request.preview.abort();
+    pendingPreviews.clear();
     sessionCwdCache.clear();
   }
 
@@ -1698,7 +1755,7 @@ export function apply(ctx, rawConfig = {}) {
     ctx.on('agent/created', ({ agent }) => ensureAgent(agent));
     ctx.on('session/event', (session, event) => {
       if (event.type !== 'workspace-root/change') return;
-      sessionCwdCache.delete(session.id);
+      invalidatePreview(session.id);
       const state = states.get(session.id);
       if (!state || state.disposed) return;
       updateDirectory(state, requestScan([state]));

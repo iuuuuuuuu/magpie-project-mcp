@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { config, counter, httpRouter, mount, project, until, writeAgents, writeCodex, writeConfig, writeServers } from './support.mjs';
+import { config, counter, holdConfigReads, httpRouter, mount, project, until, writeAgents, writeCodex, writeConfig, writeServers } from './support.mjs';
 
 const manual = { watchDebounceMs: 60000, rescanIntervalMs: 60000 };
 const names = session => session.servers.map(s => s.rawKey);
@@ -76,37 +76,6 @@ test('the startup scan also reconciles a late subscriber when a missed creation 
   assert.deepEqual(result.sessions.map(names), [[], []]);
   assert.equal(result.pools, 0);
 });
-
-function holdConfigReads(t, ...dirs) {
-  const files = dirs.map(config), reads = [];
-  const gates = files.map(() => ({ read: Promise.withResolvers(), resume: Promise.withResolvers() }));
-  const { readFile } = fs.promises;
-  t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
-    const text = await readFile(file, ...args);
-    if (!files.includes(file)) return text;
-    const gate = gates[reads.length];
-    reads.push(file);
-    if (gate) {
-      gate.read.resolve(file);
-      await gate.resume.promise;
-    }
-    return text;
-  });
-  const timeout = Promise.withResolvers();
-  const timer = setTimeout(() => timeout.reject(new Error('Missing project configuration read')), 8000);
-  return {
-    reads,
-    async wait(i) {
-      assert.equal(await Promise.race([gates[i].read.promise, timeout.promise]), files[i]);
-    },
-    resume(i) { gates[i].resume.resolve(); },
-    async finish(requests) {
-      clearTimeout(timer);
-      for (const gate of gates) gate.resume.resolve();
-      await Promise.allSettled(requests);
-    },
-  };
-}
 
 test('initial status completes before a queued refresh, with one read per batch', async (t) => {
   const dir = project(t);
@@ -201,6 +170,83 @@ test('a session status waits for the new workspace when the scanner notices a mo
   assert.equal((await app.wait('connected')).sourceFile, config(b));
   assert.deepEqual(io.reads, [config(b)]);
 });
+
+for (const move of ['before the click', 'while scanning', 'away and back']) {
+  test(`a manual refresh stays with its project when moving ${move}`, async t => {
+    const a = project(t), b = project(t);
+    const before = move === 'before the click';
+    const shared = move === 'away and back' ? a : b;
+    const router = await httpRouter(t);
+    writeServers(a, {});
+    writeConfig(shared, { url: router.url });
+    const app = mount(t, [a, shared], manual);
+    await app.wait('connected', 1);
+    const { session } = app.agents[0];
+    const refresh = () => app.status('?sessionId=0&retryFailed=1');
+    function visit(dir) {
+      session.header.cwd = dir;
+      app.events['session/event']({ id: '0' }, { type: 'workspace-root/change' });
+    }
+    // A move before the click still targets B, even if the host missed the event.
+    if (before) session.header.cwd = b;
+    const io = holdConfigReads(t, session.header.cwd);
+    const pending = refresh();
+    try {
+      await io.wait(0);
+      if (!before) visit(b);
+      if (shared === a) visit(a);
+    } finally {
+      await io.finish([pending]);
+    }
+    const [current] = (await pending).sessions;
+    assert.equal(current.cwd, shared);
+    assert.equal(current.servers[0].sharedSubscribers, 2);
+    assert.equal(router.lists, before ? 2 : 1);
+    await refresh();
+    assert.equal(router.lists, before ? 3 : 2);
+    assert.equal(router.starts, 1);
+    assert.deepEqual(router.calls, []);
+  });
+}
+
+for (const revisit of [false, true]) {
+  test(`a queued refresh ${revisit ? 'expires on a return visit' : 'survives the original visit'} before scanning`, async t => {
+    const a = project(t), b = project(t), busy = project(t);
+    const router = await httpRouter(t);
+    writeConfig(b, { url: router.url });
+    writeServers(busy, {});
+    const app = mount(t, [b, a, busy], manual);
+    await app.wait('connected');
+    function move(dir) {
+      app.agents[1].session.header.cwd = dir;
+      app.events['session/event']({ id: '1' }, { type: 'workspace-root/change' });
+    }
+    const refresh = () => app.status('?sessionId=1&retryFailed=1');
+    const io = holdConfigReads(t, busy);
+    const requests = [];
+    try {
+      // All visits below share a single queued scan behind another project.
+      app.events['session/event']({ id: '2' }, { type: 'workspace-root/change' });
+      await io.wait(0);
+      move(b);
+      requests.push(refresh());
+      if (revisit) {
+        move(a);
+        move(b);
+      }
+    } finally {
+      await io.finish(requests);
+    }
+    const [current] = (await requests[0]).sessions;
+    assert.equal(current.cwd, b);
+    assert.equal(current.servers[0].sharedSubscribers, 2);
+    assert.equal(router.lists, revisit ? 1 : 2);
+    await refresh();
+    assert.equal(router.lists, revisit ? 2 : 3);
+    assert.equal(router.starts, 1);
+    assert.deepEqual(router.calls, []);
+  });
+}
 
 test('returning to the same path never mounts results from a previous workspace visit', async t => {
   const a = project(t), b = project(t);
