@@ -12,50 +12,100 @@ function writeServer(dir, name) {
   fs.writeFileSync(config(dir), JSON.stringify({ mcpServers: { [name]: counter(dir) } }));
 }
 
-test('initial status completes before a queued refresh, with one read per batch', async (t) => {
-  const dir = project(t);
-  writeConfig(dir, { url: 'http://[invalid' });
-  const gates = [0, 1].map(() => ({ read: Promise.withResolvers(), resume: Promise.withResolvers() }));
+function holdConfigReads(t, ...dirs) {
+  const files = dirs.map(config), reads = [];
+  const gates = files.map(() => ({ read: Promise.withResolvers(), resume: Promise.withResolvers() }));
   const { readFile } = fs.promises;
-  let reads = 0;
   t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
     const text = await readFile(file, ...args);
-    const gate = file === config(dir) && gates[reads++];
+    if (!files.includes(file)) return text;
+    const gate = gates[reads.length];
+    reads.push(file);
     if (gate) {
-      gate.read.resolve();
+      gate.read.resolve(file);
       await gate.resume.promise;
     }
     return text;
   });
+  const timeout = Promise.withResolvers();
+  const timer = setTimeout(() => timeout.reject(new Error('Missing project configuration read')), 8000);
+  return {
+    reads,
+    async wait(i) {
+      assert.equal(await Promise.race([gates[i].read.promise, timeout.promise]), files[i]);
+    },
+    resume(i) { gates[i].resume.resolve(); },
+    async finish(requests) {
+      clearTimeout(timer);
+      for (const gate of gates) gate.resume.resolve();
+      await Promise.allSettled(requests);
+    },
+  };
+}
 
+test('initial status completes before a queued refresh, with one read per batch', async (t) => {
+  const dir = project(t);
+  writeConfig(dir, { url: 'http://[invalid' });
+  const io = holdConfigReads(t, dir, dir);
   const app = mount(t, [dir, dir], manual);
   const initial = app.status('?sessionId=0');
   const refreshes = [];
-  const timeout = Promise.withResolvers();
-  const timer = setTimeout(() => timeout.reject(new Error('Missing project configuration read')), 8000);
   try {
-    await Promise.race([gates[0].read.promise, timeout.promise]);
+    await io.wait(0);
     // The first read already captured its bytes. Both refreshes need the next version.
     writeServer(dir, 'updated');
     for (const id of [0, 1]) refreshes.push(app.status(`?sessionId=${id}&retryFailed=1`));
-    gates[0].resume.resolve();
-    await Promise.race([gates[1].read.promise, timeout.promise]);
+    io.resume(0);
+    await io.wait(1);
     const first = await Promise.race([initial, setImmediate()]);
     assert.ok(first, 'initial status must not wait for the blocked next read');
     assert.deepEqual(names(first.sessions[0]), ['example']);
     assert.equal(await Promise.race([...refreshes, setImmediate()]), undefined, 'refresh returned early');
   } finally {
-    clearTimeout(timer);
-    for (const gate of gates) gate.resume.resolve();
-    await Promise.allSettled([initial, ...refreshes]);
+    await io.finish([initial, ...refreshes]);
   }
   for (const reply of await Promise.all(refreshes)) {
     assert.deepEqual(names(reply.sessions[0]), ['updated']);
     assert.equal(reply.sessions[0].servers[0].sharedSubscribers, 2);
   }
   await app.wait('connected');
-  assert.equal(reads, 2);
+  assert.equal(io.reads.length, 2);
   assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+});
+
+test('all and selected status requests follow a workspace switch during their scan', { timeout: 15000 }, async (t) => {
+  const a = project(t), b = project(t);
+  writeServer(a, 'previous');
+  writeServer(b, 'updated');
+  const io = holdConfigReads(t, a, b);
+  let cwd = a;
+  const app = mount(t, [a], manual, { workingDirectory: { get: () => cwd } });
+  // Start every request before yielding, so manual refreshes join the initial scan of A.
+  const queries = ['', '?retryFailed=1', '?sessionId=0', '?sessionId=0&retryFailed=1'];
+  const replies = [];
+  const requests = queries.map(async query => {
+    const { sessions } = await app.status(query);
+    replies.push([query || 'all', sessions.map(s => [s.cwd, s.sourceFiles, names(s)])]);
+  });
+  let early;
+  try {
+    await io.wait(0);
+    cwd = b;
+    app.events['session/event']({ id: '0' }, { type: 'workspace-root/change' });
+    io.resume(0);
+    await io.wait(1);
+    await setImmediate();
+    early = replies.slice();
+  } finally {
+    await io.finish(requests);
+  }
+  await Promise.all(requests);
+  assert.deepEqual(early, [], 'no request should return before the new workspace is ready');
+  for (const [query, sessions] of replies) assert.deepEqual(sessions, [[b, [config(b)], ['updated']]], query);
+  assert.deepEqual(io.reads, [config(a), config(b)]);
+  assert.equal((await app.wait('connected')).sourceFile, config(b));
+  assert.equal(fs.existsSync(path.join(a, 'starts')), false);
+  assert.equal(fs.statSync(path.join(b, 'starts')).size, 1);
 });
 
 test('an inaccessible source keeps its live tools without freezing other sources or cold previews', async (t) => {

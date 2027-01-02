@@ -249,6 +249,10 @@ async function statIfPresent(file, isolate = false) {
   }
 }
 
+export function directoryIdentity(info) {
+  return info?.isDirectory() ? `${info.dev}:${info.ino}` : null;
+}
+
 // Watch each possible parent, including the parent of a not-yet-created hidden directory.
 export async function findConfigFiles(startDir, fileNames, searchParents = true, onDirectory) {
   const dirs = new Map();
@@ -268,8 +272,8 @@ export async function findConfigFiles(startDir, fileNames, searchParents = true,
   const checked = new Map();
   function directory(dir) {
     if (!checked.has(dir)) checked.set(dir, statIfPresent(dir, dir !== start).then((info) => {
-      if (!info?.isDirectory()) return false;
-      const identity = `${info.dev}:${info.ino}`;
+      const identity = directoryIdentity(info);
+      if (!identity) return false;
       dirs.set(dir, identity);
       onDirectory?.(dir, identity);
       return true;
@@ -277,6 +281,9 @@ export async function findConfigFiles(startDir, fileNames, searchParents = true,
     return checked.get(dir);
   }
   if (!await directory(start)) return { files: [], dirs, roots };
+  // Picking an intermediate config can stop the search before the Git root.
+  // Losing that boundary ends inheritance even if the config itself is unchanged.
+  if (onDirectory && roots.length > 1) await directory(roots.at(-1));
   const files = await Promise.all(fileNames.map(async (rel) => {
     const normalized = path.normalize(rel).split(path.sep).join('/');
     const nested = normalized === '.agents/mcp_config.json' || normalized === '.codex/config.toml';

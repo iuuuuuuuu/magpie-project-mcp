@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { config, counter, mount, project, writeAgents, writeCodex, writeConfig } from './support.mjs';
+import { config, counter, httpRouter, mount, project, until, writeAgents, writeCodex, writeConfig } from './support.mjs';
 
 const manualOnly = { watchDebounceMs: 60000, rescanIntervalMs: 60000 };
 const refresh = '?sessionId=0&retryFailed=1';
@@ -93,3 +93,168 @@ for (const change of ['parent removed', 'new Git boundary']) {
     assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
   });
 }
+
+for (const rel of ['.mcp.json', '.agents/mcp_config.json']) {
+  test(`a retained parent ${rel} stays watched until deletion without manual refresh`, async (t) => {
+    const dir = project(t), child = path.join(dir, 'sub');
+    const parent = path.join(dir, rel), nearer = path.join(child, rel);
+    fs.mkdirSync(path.dirname(nearer), { recursive: true });
+    if (rel === '.mcp.json') writeConfig(dir, counter(dir));
+    else writeAgents(dir);
+    const app = mount(t, [child], { files: [rel], rescanIntervalMs: 60000, defaultToolLoading: 'eager' });
+    const tools = app.agents[0].definitions;
+    assert.equal((await app.wait('connected')).sourceFile, parent);
+    assert.equal(tools.has('mcp__example__increment'), true);
+
+    fs.writeFileSync(nearer, '{');
+    const retained = await until(async () => {
+      const [session] = (await app.status()).sessions;
+      return session.configError && session;
+    }, 'incomplete child config detected by its watcher');
+    assert.deepEqual(retained.sourceFiles, [parent]);
+    assert.equal(retained.summary.connectedServers, 1);
+    assert.equal(tools.has('mcp__example__increment'), true);
+
+    fs.rmSync(parent);
+    await until(() => tools.size === 0, 'tool withdrawal after the retained parent file was deleted');
+    const withdrawn = await app.status();
+    assert.equal(withdrawn.sessions[0].configError, true);
+    assert.deepEqual(withdrawn.sessions[0].servers, []);
+    assert.equal(withdrawn.pools, 0);
+    assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+  });
+}
+
+test('child Git boundary changes withdraw and restore inherited tools without manual refresh', async (t) => {
+  const dir = project(t), child = path.join(dir, 'sub');
+  fs.mkdirSync(child);
+  writeConfig(dir, counter(dir));
+  const app = mount(t, [child], { files: ['.mcp.json'], rescanIntervalMs: 60000, defaultToolLoading: 'eager' });
+  const tools = app.agents[0].definitions;
+  const tool = 'mcp__example__increment';
+  assert.equal((await app.wait('connected')).sourceFile, config(dir));
+  assert.equal(tools.has(tool), true);
+
+  const boundary = path.join(child, '.git');
+  fs.mkdirSync(boundary);
+  await until(() => tools.size === 0, 'inherited tools withdrawn at a new Git boundary');
+  await until(() => app.released.size === 1, 'inherited pool released at a new Git boundary');
+  const isolated = await app.status();
+  assert.deepEqual(isolated.sessions[0].servers, []);
+  assert.equal(isolated.sessions[0].configError, undefined);
+  assert.equal(isolated.pools, 0);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+
+  assert.equal(fs.realpathSync(boundary), path.join(fs.realpathSync(dir), 'sub', '.git'));
+  fs.rmdirSync(boundary);
+  await until(() => tools.has(tool), 'parent tools restored after removing the child Git boundary');
+  assert.equal((await app.wait('connected')).sourceFile, config(dir));
+  assert.equal((await app.status()).pools, 1);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 2);
+});
+
+test('a retained hidden source follows a replaced parent directory, then releases its watch', async t => {
+  const dir = project(t), child = path.join(dir, 'sub');
+  fs.mkdirSync(path.join(child, '.agents'), { recursive: true });
+  const file = writeAgents(dir);
+  const parent = path.dirname(file);
+  const watch = t.mock.method(fs, 'watch');
+  const watched = () => watch.mock.calls.filter(c => c.arguments[0] === parent);
+  const app = mount(t, [child, child], { files: ['.agents/mcp_config.json'], rescanIntervalMs: 60000 });
+  await app.wait('connected');
+  fs.writeFileSync(path.join(child, '.agents', 'mcp_config.json'), '{');
+  await until(async () => (await app.status()).sessions.every(s => s.configError && s.sourceFiles[0] === file),
+    'both sessions to keep their parent source');
+  assert.equal(watched().length, 1);
+  const closeOld = t.mock.method(watched()[0].result, 'close');
+  assert.equal(fs.realpathSync(parent), path.join(fs.realpathSync(dir), '.agents'));
+  const backup = path.join(dir, 'old-agents');
+  assert.equal(fs.existsSync(backup), false);
+  fs.renameSync(parent, backup);
+  writeAgents(dir);
+  await until(() => watched().length === 2, 'the new directory to be watched');
+  assert.equal(closeOld.mock.callCount(), 1);
+  const closeNew = t.mock.method(watched()[1].result, 'close');
+  app.dispose(0);
+  assert.equal(closeNew.mock.callCount(), 0);
+  fs.rmSync(file);
+  await until(() => app.agents[1].definitions.size === 0, 'file deletion on the replacement directory');
+  assert.equal(closeNew.mock.callCount(), 1);
+  assert.equal((await app.status()).pools, 0);
+});
+
+for (const shadowed of [false, true]) {
+  test(`removing the project Git root withdraws a ${shadowed ? 'retained' : 'live'} intermediate source`, async t => {
+    const dir = project(t);
+    const parent = path.join(dir, 'pkg'), child = path.join(parent, 'sub');
+    fs.mkdirSync(child, { recursive: true });
+    writeConfig(parent, counter(parent));
+    const app = mount(t, [child], { files: ['.mcp.json'], rescanIntervalMs: 60000, defaultToolLoading: 'eager' });
+    assert.equal((await app.wait('connected')).sourceFile, config(parent));
+    const tools = app.agents[0].definitions;
+    if (shadowed) {
+      fs.writeFileSync(config(child), '{');
+      await until(async () => (await app.status()).sessions[0].configError, 'retained intermediate source');
+    }
+    assert.equal(tools.has('mcp__example__increment'), true);
+    const boundary = path.join(dir, '.git');
+    assert.equal(fs.realpathSync(boundary), path.join(fs.realpathSync(dir), '.git'));
+    fs.rmdirSync(boundary);
+    await until(() => tools.size === 0, 'inherited source released on removal of the Git root');
+    const { sessions, pools } = await app.status();
+    assert.equal(pools, 0);
+    assert.deepEqual(sessions[0].servers, []);
+    assert.equal(!!sessions[0].configError, shadowed);
+  });
+}
+
+test('retained parent revocations apply before a broken child allows any new servers', async t => {
+  const dir = project(t), child = path.join(dir, 'sub');
+  fs.mkdirSync(child);
+  const routers = await Promise.all([httpRouter(t), httpRouter(t), httpRouter(t)]);
+  const [original, next, lower] = routers;
+  const starts = () => routers.map(r => r.starts);
+  const parent = mcpServers => fs.writeFileSync(config(dir), JSON.stringify({ mcpServers }));
+  const old = { url: original.url };
+  parent({ example: old, removed: old, changed: old, stable: old });
+  writeAgents(dir, { url: lower.url });
+  const app = mount(t, [child], { ...manualOnly, defaultToolLoading: 'eager' });
+  const tools = app.agents[0].definitions;
+  const tool = name => tools.get(`mcp__${name}__increment`);
+  await until(() => ['example', 'removed', 'changed', 'stable'].every(tool), 'all inherited tools');
+  assert.deepEqual(starts(), [4, 0, 0]);
+
+  fs.writeFileSync(config(child), '{');
+  const [retained] = (await app.status(refresh)).sessions;
+  assert.equal(retained.configError, true);
+  assert.deepEqual(retained.sourceFiles, [config(dir)]);
+  assert.equal(retained.summary.connectedServers, 4);
+  const revoked = ['example', 'removed', 'changed'].map(tool);
+
+  parent({ example: { disabled: true }, changed: { url: next.url }, added: { url: next.url }, stable: old });
+  const restricted = await app.status(refresh);
+  assert.equal(restricted.sessions[0].configError, true);
+  const attempts = await Promise.allSettled(revoked.map(def => def.execute({}, {})));
+  assert.deepEqual({
+    names: restricted.sessions[0].servers.map(s => s.rawKey),
+    results: attempts.map(r => r.status), calls: original.calls,
+  }, { names: ['stable'], results: ['rejected', 'rejected', 'rejected'], calls: [] });
+  for (const result of attempts) assert.match(result.reason.message, /request not sent/);
+  assert.equal(restricted.pools, 1);
+  assert.deepEqual([...tools.keys()], ['mcp__stable__increment']);
+  await tool('stable').execute({}, {});
+  assert.deepEqual(original.calls, ['increment']);
+  assert.deepEqual(starts(), [4, 0, 0]);
+
+  assert.equal(fs.realpathSync(config(child)), path.join(fs.realpathSync(dir), 'sub', '.mcp.json'));
+  fs.rmSync(config(child));
+  const restored = await app.status(refresh);
+  assert.equal(restored.sessions[0].configError, undefined);
+  assert.deepEqual(restored.sessions[0].servers.map(s => s.rawKey), ['added', 'changed', 'stable']);
+  assert.deepEqual(restored.sessions[0].sourceFiles, [config(dir)]);
+  await until(() => tool('changed') && tool('added'), 'new parent targets after child removal');
+  await tool('changed').execute({}, {});
+  await tool('added').execute({}, {});
+  assert.deepEqual(routers.map(r => r.calls), [['increment'], ['increment', 'increment'], []]);
+  assert.deepEqual(starts(), [4, 2, 0]);
+});

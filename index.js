@@ -9,6 +9,7 @@ import {
   stableStringify,
   normalizeServerName,
   findConfigFiles,
+  directoryIdentity,
   parseConfigText,
   isMagpieHub,
   buildServerInput,
@@ -127,6 +128,7 @@ export function apply(ctx, rawConfig = {}) {
   const pools = new Map();
   const watchers = new Map(); // directory -> one watcher with all interested sessions
   const watchNames = new Set(options.files.flatMap((file) => file.toLowerCase().split(/[\\/]/)));
+  if (options.searchParents) watchNames.add('.git');
   const pendingAgents = new Set();
   let scanTask = Promise.resolve();
   let scanQueued = false;
@@ -895,6 +897,11 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  function sharedRead(file, reads) {
+    if (!reads.has(file)) reads.set(file, readSource(file));
+    return reads.get(file);
+  }
+
   async function discover(startDir, reads = new Map(), onDirectory) {
     const { files, dirs, roots } = await findConfigFiles(startDir, options.files, options.searchParents, onDirectory);
     const sources = new Map();
@@ -903,34 +910,64 @@ export function apply(ctx, rawConfig = {}) {
         safeWarn(`magpie-project-mcp: cannot access configuration ${path}`);
         return null;
       }
-      if (!reads.has(path)) reads.set(path, readSource(path));
-      return reads.get(path);
+      return sharedRead(path, reads);
     }));
     files.forEach((file, i) => sources.set(file.rel, { ...file, entries: entries[i] }));
     return { dirs, roots, sources, configError: entries.includes(null) };
   }
 
-  // A new, incomplete child file may temporarily shadow a healthy parent. Never
-  // resurrect a deleted child, a removed parent, or a source outside the Git boundary.
-  async function retainSources(result, previous, checks) {
+  // Only a missing path revokes a prior source. Share each check for the round;
+  // undefined means we could not check it, null means it no longer exists.
+  function retainedStat(file, checks) {
+    if (!checks.has(file)) {
+      checks.set(file, fs.promises.stat(file).catch(err => {
+        if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
+        if (!err.code) throw err;
+        return undefined;
+      }));
+    }
+    return checks.get(file);
+  }
+
+  // The nearer source is still unresolved. A parseable parent can revoke an
+  // old entry, but must not introduce a new command or unmask a changed one.
+  function confirmedParent(prior, entries) {
+    if (!entries) return prior;
+    const current = new Map(entries.map(({ rawKey, entry }) => [rawKey, entry]));
+    const retained = [];
+    for (const item of prior.entries) {
+      if (!current.has(item.rawKey)) continue;
+      retained.push(isDeepStrictEqual(current.get(item.rawKey), item.entry)
+        ? item : { rawKey: item.rawKey, entry: { disabled: true } });
+    }
+    return { ...prior, entries: retained };
+  }
+
+  // A broken child can hide a healthy parent from normal discovery. While it
+  // remains in use, keep watching that source and any intervening Git boundary.
+  async function retainSources(result, previous, checks, reads) {
     const sources = new Map(result.sources);
+    const dirs = new Map(result.dirs);
     for (const [rel, item] of sources) {
-      const prior = previous.get(rel);
+      let prior = previous.get(rel);
       if (item.entries || !prior?.entries) continue;
       if (prior.path !== item.path) {
-        const roots = result.roots.map(root => path.resolve(root, rel));
-        if (roots.indexOf(prior.path) <= roots.indexOf(item.path)) continue;
-        if (!checks.has(prior.path)) {
-          checks.set(prior.path, fs.promises.stat(prior.path).then(
-            info => info.isFile(),
-            err => err.code !== 'ENOENT' && err.code !== 'ENOTDIR',
-          ));
+        const paths = result.roots.map(root => path.resolve(root, rel));
+        const parent = paths.indexOf(prior.path);
+        if (parent <= paths.indexOf(item.path)) continue;
+        const file = await retainedStat(prior.path, checks);
+        if (file === null || (file && !file.isFile())) continue;
+        if (file) prior = confirmedParent(prior, await sharedRead(prior.path, reads));
+        for (const dir of [...result.roots.slice(0, parent + 1), path.dirname(prior.path)]) {
+          if (dirs.has(dir)) continue;
+          const info = await retainedStat(dir, checks);
+          const identity = info === undefined ? watchers.get(dir)?.identity : directoryIdentity(info);
+          if (identity) dirs.set(dir, identity);
         }
-        if (!await checks.get(prior.path)) continue;
       }
       sources.set(rel, prior);
     }
-    return sources;
+    return { sources, dirs };
   }
 
   async function reconcileBatch(batch) {
@@ -961,14 +998,20 @@ export function apply(ctx, rawConfig = {}) {
         return;
       }
       const retained = result.configError
-        ? await Promise.all(sessions.map(s => retainSources(result, s.sources, checks))) : null;
+        ? await Promise.all(sessions.map(s => retainSources(result, s.sources, checks, reads))) : null;
       for (const [i, state] of sessions.entries()) {
         if (!current(state)) continue;
-        releaseWatchers(state, result.dirs);
+        const dirs = retained ? retained[i].dirs : result.dirs;
+        if (retained) {
+          for (const [dir, identity] of dirs) {
+            if (!result.dirs.has(dir)) watchDirectory(state, dir, identity);
+          }
+        }
+        releaseWatchers(state, dirs);
         state.configError = result.configError;
         try {
           if (retained) {
-            state.sources = retained[i];
+            state.sources = retained[i].sources;
             reconcileOnce(state, readDesiredServers(state.sources));
           } else {
             state.sources = result.sources;
@@ -1287,6 +1330,15 @@ export function apply(ctx, rawConfig = {}) {
     return { id: sid, startDir: cwd, agent: null, servers: serversMap, invalid, configError };
   }
 
+  // A workspace switch replaces ready. An unrelated queued rescan does not.
+  async function waitForWorkspaces(selected) {
+    let ready;
+    do {
+      ready = selected.map(state => state.ready);
+      await Promise.all(new Set(ready));
+    } while (selected.some((state, i) => !state.disposed && state.ready !== ready[i]));
+  }
+
   async function stateForSessionId(sid, refresh) {
     if (!states.has(sid)) {
       const agent = ctx.get('agents')?.get?.(sid);
@@ -1294,17 +1346,12 @@ export function apply(ctx, rawConfig = {}) {
     }
     const state = states.get(sid);
     if (state) {
-      let ready = state.ready;
       if (refresh) {
         const dir = currentDirectory(state.agent.session);
         // Reconcile the same working directory together, but retry only the selected pools.
         await requestScan([...states.values()].filter(s => s === state || (dir && s.startDir === dir)));
-      } else await ready;
-      // A workspace change during the read supersedes this session’s snapshot.
-      while (!state.disposed && state.ready !== ready) {
-        ready = state.ready;
-        await ready;
       }
+      await waitForWorkspaces([state]);
       if (!state.disposed) return state;
     }
     const cwd = await resolveCwdForSession(sid, refresh);
@@ -1345,13 +1392,15 @@ export function apply(ctx, rawConfig = {}) {
           const selected = sid
             ? [await withTimeoutReject(stateForSessionId(sid, refresh), 12000, 'session lookup timed out')]
             : [...states.values()].filter((s) => !s.disposed);
+          if (!sid) await waitForWorkspaces(selected);
           if (refresh && (!sid || selected[0].agent)) {
             const scope = sid ? [...selected[0].servers.values()].map(entry => entry.pool) : pools.values();
             await refreshPools(scope);
+            await waitForWorkspaces(selected);
           }
           // Deduplicate by pool identity within this request, without exposing pool keys.
           const attached = { connected: new Set(), sleeping: new Set() };
-          const sessions = selected.map((s) => buildSnapshot(s, summaryOnly, attached));
+          const sessions = selected.filter(s => !s.disposed).map((s) => buildSnapshot(s, summaryOnly, attached));
           const connections = { connected: attached.connected.size, sleeping: attached.sleeping.size };
           res.end(JSON.stringify({ ok: true, generatedAt: Date.now(), pools: pools.size, connections, sessions }));
         } catch (err) {
