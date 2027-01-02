@@ -129,11 +129,13 @@ export async function httpRouter(t, { route = '/mcp', names = ['increment'], exp
       if (call) Object.assign(reply, await call(params.name));
       else reply.result = { content: [{ type: 'text', text: params.name }] };
     } else reply.error = { code: -32601, message: 'Method not found' };
+    if (reply.drop) return res.destroy();
     if (reply.status) return res.writeHead(reply.status).end();
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(reply));
   });
   await new Promise((resolve, reject) => http.once('error', reject).listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { http.close(resolve); http.closeAllConnections(); }));
+  router.http = http;
   router.url = `http://127.0.0.1:${http.address().port}${route}`;
   return router;
 }

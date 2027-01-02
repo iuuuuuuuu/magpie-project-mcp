@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import * as mcpClient from '@deepseek-ai/dsh-mcp-client';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
@@ -25,6 +26,8 @@ const DEFAULT_TOOL_CALL_TIMEOUT_MS = 60000;
 const STARTUP_TIMEOUT_MS = 45000;
 const CLOSE_TIMEOUT_MS = 12000;
 const BACKOFF_MS = [2000, 4000, 8000, 16000, 30000];
+const CATALOG_COOLDOWN_MS = 250;
+const MAX_CATALOG_READS = 4;
 
 class ProjectConfigError extends Error {
   constructor() { super('Unable to read project MCP configuration'); }
@@ -107,6 +110,9 @@ function getSdk() {
     }
     return {
       Client: mod.Client,
+      ProtocolError: mod.ProtocolError,
+      SdkErrorCode: mod.SdkErrorCode,
+      SdkHttpError: mod.SdkHttpError,
       StreamableHTTPClientTransport: mod.StreamableHTTPClientTransport,
       StdioClientTransport: stdioMod.StdioClientTransport,
     };
@@ -154,7 +160,7 @@ export function apply(ctx, rawConfig = {}) {
       const lines = [...pool.tools.keys()]
         .sort()
         .map((rawName) => {
-          const summary = summarizeTool(pool.tools.get(rawName).raw.description);
+          const summary = summarizeTool(pool.tools.get(rawName).description);
           return summary === '' ? `- ${rawName}` : `- ${rawName}: ${summary}`;
         });
       parts.push([
@@ -192,12 +198,19 @@ export function apply(ctx, rawConfig = {}) {
       attempt: 0,
       connectedAt: 0,
       sleepingAt: 0,
-      tools: new Map(), // rawName -> { raw, definition }
+      tools: new Map(), // raw name -> options shared by sessions with the same contract
       prompt: null,
+      listChanged: false,
+      listTimer: null,
+      nextListAt: 0,
+      listDelay: CATALOG_COOLDOWN_MS,
+      catalogStale: false,
       instructionsRaw: '',
       instructionsText: '',
       lastUsedAt: Date.now(),
       inFlight: 0,
+      requests: new Set(),
+      draining: new Set(),
       waking: null,
       refreshing: null,
       retryTimer: null,
@@ -213,20 +226,22 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   async function closeSpecificClient(client, transport, genAbort) {
-    try { genAbort?.abort(); } catch {}
-    try { if (client) client.onclose = undefined; } catch {}
-    try { if (client) client.onerror = undefined; } catch {}
     try {
-      if (client) await withTimeout(client.close(), CLOSE_TIMEOUT_MS, null);
-      else if (transport) await withTimeout(transport.close(), CLOSE_TIMEOUT_MS, null);
+      genAbort?.abort();
+      if (client) client.onclose = undefined;
+      // While the SDK probes the protocol, the transport owns the probe but
+      // is not yet bound to the client. client.close() alone would be a no-op.
+      const closing = client?.transport ? client.close() : transport?.close();
+      if (closing) await withTimeoutReject(closing, CLOSE_TIMEOUT_MS, 'closing MCP transport timed out');
     } catch (err) {
-      safeWarn(`magpie-project-mcp: close warning: ${errText(err)}`);
+      safeWarn(`magpie-project-mcp: close warning: ${redactSecretText(errText(err))}`);
     }
   }
 
-  /** Serialize closes per pool so a concurrent wake never overlaps a half-closed generation. */
-  function closePoolConnection(pool, detachOnlyIfCurrent = null) {
-    const task = (pool.closeChain || Promise.resolve()).then(async () => {
+  // Serialize normal closes. An expired HTTP session stops accepting new calls,
+  // but other requests that the server already accepted may still have replies.
+  function closePoolConnection(pool, detachOnlyIfCurrent = null, preserveReplies = false) {
+    const task = pool.closeChain.then(async () => {
       const client = pool.client;
       const transport = pool.transport;
       const genAbort = pool.generationAbort;
@@ -234,6 +249,22 @@ export function apply(ctx, rawConfig = {}) {
       pool.client = null;
       pool.transport = null;
       pool.generationAbort = null;
+      clearTimeout(pool.listTimer);
+      pool.listTimer = null;
+      pool.nextListAt = 0;
+      pool.listDelay = CATALOG_COOLDOWN_MS;
+      pool.listChanged = false;
+      pool.refreshing = null;
+      const pending = pool.requests;
+      pool.requests = new Set();
+      if (preserveReplies && pending.size && !pool.retired) {
+        const close = () => {
+          if (pool.draining.delete(close)) return closeSpecificClient(client, transport, genAbort);
+        };
+        pool.draining.add(close);
+        Promise.allSettled(pending).then(close);
+        return;
+      }
       pool.closing = true;
       try {
         await closeSpecificClient(client, transport, genAbort);
@@ -241,57 +272,71 @@ export function apply(ctx, rawConfig = {}) {
         pool.closing = false;
       }
     });
-    pool.closeChain = task.catch(() => {});
+    pool.closeChain = task;
     return task;
   }
 
-  async function fetchAllTools(client) {
-    const all = [];
-    let cursor;
-    do {
-      const page = await withTimeoutReject(
-        cursor === undefined ? client.listTools() : client.listTools({ cursor }),
-        30000,
-        'tools/list timed out',
-      );
-      if (Array.isArray(page?.tools)) all.push(...page.tools);
-      cursor = page?.nextCursor;
-    } while (cursor);
-    return all;
+  // The SDK walks all pages and populates the output-schema cache. A change
+  // during discovery invalidates the snapshot, not the connection. Bound even
+  // a server that announces a change in response to every list request.
+  async function readToolMap(pool, client, budgetMs) {
+    const signal = AbortSignal.any([pool.generationAbort.signal, AbortSignal.timeout(budgetMs)]);
+    for (let i = 0; i < MAX_CATALOG_READS; i++) {
+      signal.throwIfAborted();
+      pool.listChanged = false;
+      let page;
+      try {
+        page = await client.listTools(undefined, {
+          signal, timeout: Math.min(30000, budgetMs), cacheMode: 'refresh',
+        });
+      } catch (err) {
+        if (pool.listChanged && !transportFailure(pool, client, err)) continue;
+        throw err;
+      }
+      signal.throwIfAborted();
+      if (!pool.listChanged) return buildToolMap(pool, page.tools);
+    }
+    throw new Error('MCP tool list changed during every read');
   }
 
   function buildToolMap(pool, rawTools) {
     const map = new Map();
-    for (const tool of rawTools || []) {
-      if (!tool || typeof tool.name !== 'string' || !tool.name) continue;
-      if (pool.resolved.enabledTools && !pool.resolved.enabledTools.includes(tool.name)) continue;
-      if (pool.resolved.disabledTools?.includes(tool.name)) continue;
-      // Avoid colliding with the on-demand loader tool name (official mcp-client does the same).
-      if (tool.name === 'load_tools') continue;
-      const publicName = publicToolName(pool.serverName, tool.name);
-      try {
-        const definition = mcpClient.createMcpToolDefinition(ctx, {
-          name: publicName,
-          rawName: tool.name,
-          description: tool.description ?? '',
-          inputSchema: tool.inputSchema,
-          outputSchema: tool.outputSchema,
-          taskRequired: tool.execution?.taskSupport === 'required',
-          call: (args, execution) => poolCall(pool, tool.name, args, execution),
-        });
-        map.set(tool.name, { raw: tool, definition });
-      } catch (err) {
-        safeWarn(`magpie-project-mcp: skip tool ${pool.serverName}/${tool.name}: ${errText(err)}`);
+    const { enabledTools, disabledTools } = pool.resolved;
+    const enabled = enabledTools && new Set(enabledTools);
+    const disabled = new Set(disabledTools);
+    let changed = false;
+    for (const tool of rawTools) {
+      const rawName = tool.name;
+      if (!rawName || rawName === 'load_tools' || disabled.has(rawName) || (enabled && !enabled.has(rawName))) continue;
+      const previous = pool.tools.get(rawName);
+      const item = {
+        name: previous?.name ?? publicToolName(pool.serverName, rawName),
+        rawName,
+        description: tool.description ?? '',
+        inputSchema: tool.inputSchema,
+        outputSchema: tool.outputSchema,
+        taskRequired: tool.execution?.taskSupport === 'required',
+      };
+      if (previous && isDeepStrictEqual(previous, item)) map.set(rawName, previous);
+      else {
+        changed = true;
+        map.set(rawName, item);
       }
     }
-    return map;
+    return !changed && map.size === pool.tools.size ? pool.tools : map;
   }
 
-  function syncAllSubscribers(pool) {
-    for (const state of [...pool.subscribers]) {
+  function publishCatalog(pool, tools) {
+    pool.catalogStale = false;
+    const changed = pool.tools !== tools;
+    if (changed) {
+      pool.tools = tools;
+      pool.prompt = null;
+    }
+    for (const state of pool.subscribers) {
       if (state.disposed) continue;
       const entry = state.servers.get(pool.serverName);
-      if (entry?.pool !== pool) continue;
+      if (entry?.pool !== pool || (!changed && !entry.needsSync)) continue;
       try { syncSessionEntry(state, pool.serverName, entry); } catch (err) {
         safeWarn(`magpie-project-mcp: sync session ${state.id} tools for ${pool.serverName} failed: ${errText(err)}`);
       }
@@ -324,6 +369,7 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     const generationAbort = new AbortController();
+    pool.sdk = sdk;
     pool.generationAbort = generationAbort;
     const config = pool.resolved;
     const client = new sdk.Client({ name: 'dsh-mcp-client', version: '0.0.1' }, {
@@ -333,16 +379,17 @@ export function apply(ctx, rawConfig = {}) {
         tools: {
           autoRefresh: false,
           debounceMs: 0,
-          onChanged: () => { schedulePoolToolsRefresh(pool, client); },
+          onChanged() {
+            if (pool.client !== client || generationAbort.signal.aborted) return;
+            pool.listChanged = true;
+            schedulePoolToolsRefresh(pool, client, true);
+          },
         },
       },
     });
-    const current = client;
     client.onclose = () => {
-      if (pool.status !== 'connected' || pool.retired || pool.client !== current || generationAbort.signal.aborted) return;
-      handlePoolLost(pool, 'connection closed', current);
+      if (!generationAbort.signal.aborted) handlePoolLost(pool, 'connection closed', client);
     };
-    client.onerror = () => { /* non-fatal transport notifications are handled via reconnect/call retry */ };
 
     let transport;
     if (config.transport === 'streamable-http') {
@@ -370,15 +417,13 @@ export function apply(ctx, rawConfig = {}) {
       if (generationAbort.signal.aborted || pool.client !== client || pool.retired) {
         throw new Error('connection superseded during startup');
       }
-      const rawTools = await withTimeoutReject(fetchAllTools(client), 35000, 'tools/list timed out');
+      const nextMap = await readToolMap(pool, client, 35000);
       if (generationAbort.signal.aborted || pool.client !== client || pool.retired) {
         throw new Error('connection superseded during tool discovery');
       }
-      const nextMap = buildToolMap(pool, rawTools);
       const rawInstr = (client.getInstructions?.() || '').trimEnd();
 
-      pool.tools = nextMap;
-      pool.prompt = null;
+      if (rawInstr !== pool.instructionsRaw) pool.prompt = null;
       pool.instructionsRaw = rawInstr;
       pool.instructionsText = rawInstr ? `### MCP server: ${pool.serverName}\n\n${rawInstr}` : '';
       pool.status = 'connected';
@@ -390,7 +435,8 @@ export function apply(ctx, rawConfig = {}) {
       pool.attempt = 0;
       clearPoolRetryTimer(pool);
 
-      syncAllSubscribers(pool);
+      publishCatalog(pool, nextMap);
+      if (pool.listChanged) schedulePoolToolsRefresh(pool, client, true);
       safeInfo(`magpie-project-mcp: shared pool ${pool.serverName} connected (${config.transport}, ${pool.tools.size} tools, ${pool.subscribers.size} session subscriber(s))`);
       return client;
     } catch (err) {
@@ -428,32 +474,77 @@ export function apply(ctx, rawConfig = {}) {
     });
   }
 
-  function handlePoolLost(pool, reason, clientRef) {
+  function handlePoolLost(pool, reason, clientRef, failure) {
     if (pool.retired || disposed || pool.status !== 'connected' || pool.client !== clientRef) return;
     pool.status = 'reconnecting';
     pool.error = reason;
     pool.lastAutoRetryAt = Date.now();
-    closePoolConnection(pool, clientRef).then(() => {
+    closePoolConnection(pool, clientRef, failure === 'session').then(() => {
       if (pool.status === 'reconnecting') schedulePoolRetry(pool, 1000);
     }).catch((err) => safeWarn(`magpie-project-mcp: disconnect failed: ${errText(err)}`));
   }
 
-  function schedulePoolToolsRefresh(pool, client) {
-    if (pool.retired || pool.closing || pool.client !== client) return;
+  function transportFailure(pool, client, err) {
+    const { ProtocolError, SdkErrorCode, SdkHttpError } = pool.sdk;
+    // A JSON-RPC error is a reply, even when its message mentions another connection.
+    if (err instanceof ProtocolError) return null;
+    if (err instanceof SdkHttpError) {
+      const refused = client.transport?.sessionId && (err.status === 404 ||
+        (err.status === 400 && /session|not initialized/i.test(err.data?.text)));
+      return refused ? 'session' : null;
+    }
+    if (pool.client !== client || err?.code === SdkErrorCode.ConnectionClosed ||
+        err?.code === SdkErrorCode.NotConnected) return 'connection';
+    const code = err?.cause?.code ?? err?.code;
+    if (code === 'ECONNREFUSED') return pool.meta.transport === 'streamable-http' ? 'session' : 'connection';
+    if (['ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET'].includes(code) ||
+        /^(?:fetch failed|socket hang up|connection (?:closed|lost)|disconnected)$/i.test(errText(err))) {
+      // An HTTP request can lose its socket without losing the shared MCP session.
+      return pool.meta.transport === 'streamable-http' ? 'request' : 'connection';
+    }
+    return null;
+  }
+
+  function schedulePoolToolsRefresh(pool, client, automatic = false) {
+    if (pool.retired || pool.closing || pool.client !== client || pool.status !== 'connected') return;
     if (pool.refreshing) return pool.refreshing;
+    // A server can also emit list_changed just after every reply. Keep one
+    // trailing refresh per pool. Explicit refreshes bypass the cooldown.
+    const delay = pool.nextListAt - Date.now();
+    if (automatic && delay > 0) {
+      if (!pool.listTimer) {
+        pool.listTimer = setTimeout(() => {
+          pool.listTimer = null;
+          schedulePoolToolsRefresh(pool, client, true);
+        }, Math.min(delay, 10000));
+        pool.listTimer.unref?.();
+      }
+      return;
+    }
+    clearTimeout(pool.listTimer);
+    pool.listTimer = null;
+    const previous = pool.tools;
     pool.refreshing = (async () => {
       try {
-        const rawTools = await withTimeoutReject(fetchAllTools(client), 20000, 'tools/list refresh timed out');
-        if (pool.client !== client || pool.retired) return;
-        pool.tools = buildToolMap(pool, rawTools);
-        pool.prompt = null;
-        syncAllSubscribers(pool);
-        pool.lastUsedAt = Date.now();
+        const tools = await readToolMap(pool, client, 20000);
+        if (pool.client !== client || pool.retired || pool.status !== 'connected') return;
+        publishCatalog(pool, tools);
         safeInfo(`magpie-project-mcp: refreshed shared pool ${pool.serverName} tool list (${pool.tools.size} tools)`);
       } catch (err) {
+        if (pool.client !== client || pool.retired || pool.status !== 'connected') return;
+        const failure = transportFailure(pool, client, err);
+        if (failure && failure !== 'request') handlePoolLost(pool, 'connection lost during tool discovery', client, failure);
+        else pool.catalogStale = true;
         safeWarn(`magpie-project-mcp: tool list refresh failed for ${pool.serverName}: ${redactSecretText(errText(err))}`);
       } finally {
-        pool.refreshing = null;
+        if (pool.client === client) {
+          pool.refreshing = null;
+          const repeated = automatic && delay > -CATALOG_COOLDOWN_MS && pool.tools === previous;
+          pool.listDelay = repeated ? Math.min(10000, pool.listDelay * 2) : CATALOG_COOLDOWN_MS;
+          pool.nextListAt = Date.now() + pool.listDelay;
+          // A burst beyond the per-read limit still gets a chance to settle.
+          if (pool.listChanged) schedulePoolToolsRefresh(pool, client, true);
+        }
       }
     })();
     return pool.refreshing;
@@ -463,45 +554,71 @@ export function apply(ctx, rawConfig = {}) {
   // Business tool invocation through the shared pool (dynamic client lookup)
   // ---------------------------------------------------------------------------
 
-  async function rawCallOnce(pool, rawName, args, exec) {
-    const client = pool.client;
-    if (!client || pool.status !== 'connected') {
-      throw new Error(`mcp-client(${pool.serverName}): server is disconnected (${pool.status})`);
+  // Cancelling one waiter must not interrupt other sessions sharing the wake.
+  async function waitForPool(pool, signal) {
+    signal?.throwIfAborted();
+    const ready = ensurePoolLive(pool);
+    if (!signal || !pool.waking) return ready;
+    const cancelled = Promise.withResolvers();
+    const cancel = () => cancelled.reject(signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      return await Promise.race([ready, cancelled.promise]);
+    } finally {
+      signal.removeEventListener('abort', cancel);
     }
-    const genSignal = pool.generationAbort?.signal;
-    const signal = genSignal && exec?.signal
-      ? AbortSignal.any([exec.signal, genSignal])
-      : (exec?.signal || genSignal || undefined);
-    return client.callTool({
-      name: rawName,
-      arguments: args && typeof args === 'object' ? args : {},
-    }, {
-      signal,
-      timeout: pool.resolved.toolCallTimeoutMs || DEFAULT_TOOL_CALL_TIMEOUT_MS,
-    });
   }
 
-  async function poolCall(pool, rawName, args, exec) {
-    pool.inFlight = (pool.inFlight || 0) + 1;
+  function checkRegistration(entry, item) {
+    if (entry.disposed || entry.registrations.get(item.rawName)?.item !== item ||
+        entry.pool.tools.get(item.rawName) !== item) {
+      throw new Error(`MCP tool ${item.name} changed or is no longer loaded in this session; request not sent. Check the current tool list.`);
+    }
+  }
+
+  async function poolCall(entry, item, args, exec) {
+    const { pool } = entry;
+    const { rawName } = item;
+    const signal = exec?.signal;
+    signal?.throwIfAborted();
+    checkRegistration(entry, item);
+    pool.inFlight++;
     pool.lastUsedAt = Date.now();
     try {
-      const client = await ensurePoolLive(pool);
-      exec?.signal?.throwIfAborted?.();
+      const client = await waitForPool(pool, signal);
+      signal?.throwIfAborted();
+      // Waking can replace this contract or detach its session before dispatch.
+      checkRegistration(entry, item);
+      if (pool.client !== client || pool.status !== 'connected') {
+        throw new Error(`MCP server ${pool.serverName} disconnected before dispatch; request not sent.`);
+      }
+      const generation = pool.generationAbort.signal;
+      const pending = pool.requests;
+      const request = client.callTool({
+        name: rawName,
+        arguments: args && typeof args === 'object' ? args : {},
+      }, {
+        signal: signal ? AbortSignal.any([signal, generation]) : generation,
+        timeout: pool.resolved.toolCallTimeoutMs || DEFAULT_TOOL_CALL_TIMEOUT_MS,
+        // Pin the checked schemas. The SDK otherwise may re-list and send a
+        // second tools/call after a parameter-header mismatch on modern MCP.
+        toolDefinition: { name: rawName, inputSchema: item.inputSchema, outputSchema: item.outputSchema },
+      });
+      pending.add(request);
       try {
-        return await rawCallOnce(pool, rawName, args, exec);
+        return await request;
       } catch (err) {
-        exec?.signal?.throwIfAborted?.();
-        const msg = errText(err);
-        const rejected = pool.transport?.sessionId && (err?.status === 404 ||
-          (err?.status === 400 && /session|not initialized/i.test(err?.data?.text)));
-        if (pool.client === client && !rejected &&
-            !/session (?:expired|not found|closed)|connection (?:closed|lost)|disconnected|ECONNRESET|EPIPE|fetch failed|socket hang up/i.test(msg)) throw err;
+        signal?.throwIfAborted();
+        const failure = transportFailure(pool, client, err);
+        if (!failure) throw err;
         // A dropped reply does not mean the server did not commit the operation.
-        handlePoolLost(pool, 'connection lost during call', client);
-        throw new Error(`MCP ${pool.serverName}/${rawName}: outcome unknown after disconnect; check the result before retrying (${redactSecretText(msg)})`);
+        if (failure !== 'request') handlePoolLost(pool, 'connection lost during call', client, failure);
+        throw new Error(`MCP ${pool.serverName}/${rawName}: outcome unknown after disconnect; check the result before retrying (${redactSecretText(errText(err))})`);
+      } finally {
+        pending.delete(request);
       }
     } finally {
-      pool.inFlight = Math.max(0, (pool.inFlight || 1) - 1);
+      pool.inFlight--;
       pool.lastUsedAt = Date.now();
     }
   }
@@ -510,7 +627,7 @@ export function apply(ctx, rawConfig = {}) {
   // Per-session tool registration (each session owns its loader & loaded names)
   // ---------------------------------------------------------------------------
 
-  function makeLoaderTool(state, name, pool) {
+  function makeLoaderTool(state, name, entry) {
     const loaderPublicName = publicToolName(name, 'load_tools');
     return defineTool({
       name: loaderPublicName,
@@ -518,7 +635,7 @@ export function apply(ctx, rawConfig = {}) {
       guidance: {
         section: `mcp:${name}:tools`,
         order: 'MCP_SERVERS',
-        text: () => buildCatalogPrompt(pool, name, loaderPublicName),
+        text: () => buildCatalogPrompt(entry.pool, name, loaderPublicName),
       },
       parameters: { tools: {
         type: 'array',
@@ -530,8 +647,22 @@ export function apply(ctx, rawConfig = {}) {
         schema: { type: 'string' },
         render: (_args, value) => [{ type: 'text', text: String(value) }],
       },
-      execute: (args, exec) => handleLoadTools(state, name, pool, args, exec),
+      execute: (args, exec) => handleLoadTools(state, name, entry, args, exec),
     });
+  }
+
+  function registerTool(toolsSvc, entry, item) {
+    const definition = mcpClient.createMcpToolDefinition(ctx, {
+      ...item,
+      call: (args, exec) => poolCall(entry, item, args, exec),
+    });
+    entry.registrations.set(item.rawName, { item, dispose: toolsSvc.register(definition) });
+  }
+
+  function unregisterTool(dispose, name) {
+    try { dispose(); } catch (err) {
+      safeWarn(`magpie-project-mcp: could not unregister ${name}: ${redactSecretText(errText(err))}`);
+    }
   }
 
   /** Synchronous per-session sync of loader + registered business tools from the pool's current catalog. */
@@ -545,63 +676,57 @@ export function apply(ctx, rawConfig = {}) {
 
     if (isOnDemand) {
       if (!entry.loaderDispose) {
-        entry.loaderDispose = toolsSvc.register(makeLoaderTool(state, name, pool));
+        entry.loaderDispose = toolsSvc.register(makeLoaderTool(state, name, entry));
       }
     } else if (entry.loaderDispose) {
-      try { entry.loaderDispose(); } catch {}
+      unregisterTool(entry.loaderDispose, `${name}/load_tools`);
       entry.loaderDispose = null;
     }
 
-    const want = new Set();
+    const want = isOnDemand ? entry.loadedToolNames : pool.tools;
     if (isOnDemand) {
-      for (const rn of entry.loadedToolNames) {
-        if (pool.tools.has(rn)) want.add(rn);
-        else entry.loadedToolNames.delete(rn);
-      }
-    } else {
-      for (const rn of pool.tools.keys()) want.add(rn);
+      for (const rn of want) if (!pool.tools.has(rn)) want.delete(rn);
     }
-
-    for (const [rn, dispose] of [...entry.toolDisposers]) {
-      if (!want.has(rn)) {
-        try { dispose(); } catch {}
-        entry.toolDisposers.delete(rn);
-      }
+    for (const [rn, registration] of entry.registrations) {
+      if (want.has(rn) && pool.tools.get(rn) === registration.item) continue;
+      entry.registrations.delete(rn);
+      unregisterTool(registration.dispose, registration.item.name);
     }
-    for (const rn of want) {
-      if (entry.toolDisposers.has(rn)) continue;
-      const item = pool.tools.get(rn);
-      if (!item) continue;
+    for (const rn of want.keys()) {
+      if (entry.registrations.has(rn)) continue;
       try {
-        entry.toolDisposers.set(rn, toolsSvc.register(item.definition));
+        registerTool(toolsSvc, entry, pool.tools.get(rn));
       } catch (err) {
-        safeWarn(`magpie-project-mcp: could not register ${name}/${rn} in session ${state.id}: ${errText(err)}`);
+        safeWarn(`magpie-project-mcp: could not register ${name}/${rn} in session ${state.id}: ${redactSecretText(errText(err))}`);
       }
     }
-    entry.needsSync = entry.toolDisposers.size !== want.size;
+    entry.needsSync = entry.registrations.size !== want.size;
   }
 
-  async function handleLoadTools(state, name, pool, args, exec) {
-    const requested = Array.isArray(args?.tools) ? args.tools.map((t) => String(t)) : [];
-    if (requested.length === 0) throw new Error(`${pool.meta.toolLoading === 'eager' ? 'load_tools' : `mcp__${name}__load_tools`} requires at least one tool name`);
-
-    const entry = state.servers.get(name);
-    if (!entry || entry.pool !== pool || entry.disposed || state.disposed) {
-      throw new Error(`MCP server ${name} is no longer configured for this session`);
-    }
+  async function handleLoadTools(state, name, entry, args, exec) {
+    const { pool } = entry;
+    const signal = exec?.signal;
+    const checkLoader = () => {
+      signal?.throwIfAborted();
+      if (state.disposed || entry.disposed || state.servers.get(name) !== entry) {
+        throw new Error(`MCP server ${name} is no longer configured for this session`);
+      }
+    };
+    checkLoader();
+    const requested = new Set(Array.isArray(args?.tools) ? args.tools.map(String) : []);
+    if (!requested.size) throw new Error(`${publicToolName(name, 'load_tools')} requires at least one tool name`);
 
     pool.lastUsedAt = Date.now();
     try {
-      await ensurePoolLive(pool);
+      await waitForPool(pool, signal);
     } catch (err) {
+      checkLoader();
       const cleanError = redactSecretText(errText(err));
       throw new Error(`MCP server ${name} is currently unreachable (auto-reconnect failed): ${cleanError}`);
     }
-    if (state.disposed || entry.disposed || state.servers.get(name) !== entry) {
-      throw new Error(`MCP server ${name} is no longer configured for this session`);
-    }
+    checkLoader();
 
-    const unknown = requested.filter((n) => !pool.tools.has(n));
+    const unknown = [...requested].filter((n) => !pool.tools.has(n));
     if (unknown.length > 0) {
       throw new Error(`MCP server ${name} does not offer ${unknown.map((n) => `"${n}"`).join(', ')}; use names from its on-demand tool list`);
     }
@@ -611,18 +736,18 @@ export function apply(ctx, rawConfig = {}) {
 
     const loaded = [];
     const present = [];
-    for (const rawName of new Set(requested)) {
+    for (const rawName of requested) {
       const item = pool.tools.get(rawName);
-      if (entry.toolDisposers.has(rawName)) {
-        present.push(item.definition.name);
+      if (entry.registrations.has(rawName)) {
+        present.push(item.name);
         continue;
       }
       try {
-        entry.toolDisposers.set(rawName, toolsSvc.register(item.definition));
+        registerTool(toolsSvc, entry, item);
         entry.loadedToolNames.add(rawName);
-        loaded.push(item.definition.name);
+        loaded.push(item.name);
       } catch (err) {
-        throw new Error(`Could not load tool ${item.definition.name}: ${errText(err)}`);
+        throw new Error(`Could not load tool ${item.name}: ${redactSecretText(errText(err))}`);
       }
     }
     pool.lastUsedAt = Date.now();
@@ -638,9 +763,12 @@ export function apply(ctx, rawConfig = {}) {
 
   function detachSessionEntry(state, name, entry) {
     entry.disposed = true;
-    if (entry.loaderDispose) { try { entry.loaderDispose(); } catch {} entry.loaderDispose = null; }
-    for (const [, dispose] of entry.toolDisposers) { try { dispose(); } catch {} }
-    entry.toolDisposers.clear();
+    if (entry.loaderDispose) {
+      unregisterTool(entry.loaderDispose, `${name}/load_tools`);
+      entry.loaderDispose = null;
+    }
+    for (const { item, dispose } of entry.registrations.values()) unregisterTool(dispose, item.name);
+    entry.registrations.clear();
     entry.loadedToolNames.clear();
 
     const pool = entry.pool;
@@ -654,6 +782,7 @@ export function apply(ctx, rawConfig = {}) {
   function retirePool(pool) {
     pool.retired = true;
     clearPoolRetryTimer(pool);
+    for (const close of pool.draining) close();
     if (pools.get(pool.key) === pool) pools.delete(pool.key);
     pool.subscribers.clear();
     closePoolConnection(pool)
@@ -922,7 +1051,7 @@ export function apply(ctx, rawConfig = {}) {
           meta: { ...d.meta, transport: d.resolved.transport, toolLoading: d.resolved.toolLoading },
           loadedToolNames: new Set(),
           loaderDispose: null,
-          toolDisposers: new Map(),
+          registrations: new Map(),
           disposed: false,
         };
         state.servers.set(name, entry);
@@ -1022,17 +1151,18 @@ export function apply(ctx, rawConfig = {}) {
       loadedTools: 0,
       sleepingLoadedTools: 0,
     };
-    for (const { pool, toolDisposers } of state.servers.values()) {
+    for (const { pool, registrations } of state.servers.values()) {
       if (!pool) continue;
       // The catalogue belongs to the pool, but only this session owns its registrations.
       summary.totalTools += pool.tools.size;
-      summary.loadedTools += toolDisposers.size;
+      summary.loadedTools += registrations.size;
+      if (pool.catalogStale) summary.staleCatalogs = (summary.staleCatalogs || 0) + 1;
       if (pool.status === 'connected') {
         summary.connectedServers++;
         if (!isPreview) attached.connected.add(pool);
       } else if (pool.status === 'sleeping') {
         summary.sleepingServers++;
-        summary.sleepingLoadedTools += toolDisposers.size;
+        summary.sleepingLoadedTools += registrations.size;
         if (!isPreview) attached.sleeping.add(pool);
       } else if (pool.status === 'reconnecting') {
         summary.reconnectingServers++;
@@ -1060,9 +1190,9 @@ export function apply(ctx, rawConfig = {}) {
         for (const [rawName, item] of pool.tools) {
           tools.push({
             rawName,
-            fullName: item.definition.name,
-            description: (item.raw.description || '').trim(),
-            loaded: entry.toolDisposers.has(rawName),
+            fullName: item.name,
+            description: item.description.trim(),
+            loaded: entry.registrations.has(rawName),
           });
         }
       }
@@ -1078,6 +1208,7 @@ export function apply(ctx, rawConfig = {}) {
         transport: meta.transport || (String(meta.target || '').startsWith('http') ? 'streamable-http' : 'stdio'),
         status: status || 'connecting',
         error: serverError,
+        catalogStale: pool?.catalogStale || undefined,
         attempt: pool?.attempt || 0,
         maxAttempts: pool?.retryTimer ? BACKOFF_MS.length : 0,
         nextRetryAtMs: pool?.nextRetryAtMs || 0,
@@ -1150,7 +1281,7 @@ export function apply(ctx, rawConfig = {}) {
         serverName: name,
         pool: pools.get(d.key) || null,
         meta: { ...d.meta, transport: d.resolved.transport, toolLoading: d.resolved.toolLoading },
-        toolDisposers: new Map(),
+        registrations: new Map(),
       });
     }
     return { id: sid, startDir: cwd, agent: null, servers: serversMap, invalid, configError };
