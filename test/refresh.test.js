@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { Client } from '@modelcontextprotocol/client';
 import { httpRouter, mount, project, until, writeConfig } from './support.mjs';
 
 const loader = 'mcp__example__load_tools';
@@ -229,3 +230,170 @@ for (const operation of ['tools/list', 'tools/call']) {
     }
   });
 }
+
+test('a failed list on reconnect, not call expiry itself, marks the retained catalog stale', async t => {
+  const dir = project(t);
+  const router = await httpRouter(t, { expire: true, list(n) {
+    if (n === 2) return { error: { code: -32603, message: 'catalog unavailable on reconnect' } };
+    return page(n === 1 ? 'increment' : 'replacement');
+  } });
+  writeConfig(dir, { url: router.url });
+  const app = mount(t, [dir], { defaultToolLoading: 'eager', rescanIntervalMs: 60000 });
+  await app.wait('connected');
+  const tool = app.agents[0].definitions.get('mcp__example__increment');
+  await assert.rejects(tool.execute({}, {}), /outcome unknown/);
+  assert.equal((await app.server()).status, 'reconnecting');
+  const lost = await catalogSnapshot(app);
+  assert.match((await app.wait('failed')).error, /catalog unavailable on reconnect/);
+  const failed = await catalogSnapshot(app);
+  await app.wait('connected');
+  assert.deepEqual([router.starts, router.lists, router.calls], [3, 3, ['increment']]);
+  assert.deepEqual([lost, failed, await catalogSnapshot(app)], [
+    { tools: ['increment'], catalogStale: false, staleCatalogs: 0, headerStaleCatalogs: 0 },
+    { tools: ['increment'], catalogStale: true, staleCatalogs: 1, headerStaleCatalogs: 1 },
+    { tools: ['replacement'], catalogStale: false, staleCatalogs: 0, headerStaleCatalogs: 0 },
+  ]);
+});
+
+test('idle release interrupts a refresh without losing the stale warning or waking on status',
+  { timeout: 25000 }, async t => {
+    const dir = project(t);
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    const router = await httpRouter(t, { async list(n) {
+      if (n === 2) {
+        started.resolve();
+        await release.promise;
+        return page('late');
+      }
+      return page(n === 1 ? 'original' : 'recovered');
+    } });
+    t.after(() => release.resolve());
+    writeConfig(dir, { url: router.url });
+    const app = mount(t, [dir], { idleReleaseMs: 10000, rescanIntervalMs: 1000 });
+    const initial = await app.wait('connected');
+    const [refresh] = await Promise.all([app.status('?retryFailed=1'), started.promise]);
+    assert.equal(refresh.ok, true);
+    const sleeping = await until(async () => {
+      const server = await app.server();
+      return server.status === 'sleeping' && server;
+    }, 'idle release while refreshing', 15000);
+    assert.equal(sleeping.lastUsedAt, initial.lastUsedAt);
+    assert.ok(sleeping.sleepingSince >= initial.lastUsedAt + 10000);
+    release.resolve();
+    const cached = await catalogSnapshot(app, '?retryFailed=1');
+    assert.equal((await app.server()).status, 'sleeping');
+    assert.deepEqual([router.starts, router.lists], [1, 2]);
+    await app.agents[0].definitions.get(loader).execute({ tools: ['recovered'] }, {});
+    assert.equal((await app.server()).status, 'connected');
+    assert.deepEqual([router.starts, router.lists, router.calls], [2, 3, []]);
+    assert.deepEqual([cached, await catalogSnapshot(app)], [
+      { tools: ['original'], catalogStale: true, staleCatalogs: 1, headerStaleCatalogs: 1 },
+      { tools: ['recovered'], catalogStale: false, staleCatalogs: 0, headerStaleCatalogs: 0 },
+    ]);
+  });
+
+test('manual refresh after a slow list returned in the background queues one later read for the pool',
+  { timeout: 15000 }, async t => {
+    const dir = project(t);
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    const router = await httpRouter(t, { async list(n) {
+      if (n === 2) {
+        started.resolve();
+        await release.promise;
+      }
+      return page(n <= 2 ? 'original' : 'current');
+    } });
+    t.after(() => release.resolve());
+    writeConfig(dir, { url: router.url });
+    const app = mount(t, [dir, dir]);
+    await app.wait('connected');
+    const tools = app.agents[0].definitions;
+    await tools.get(loader).execute({ tools: ['original'] }, {});
+    const old = tools.get('mcp__example__original');
+    const retry = id => app.status(`?sessionId=${id}&retryFailed=1`);
+    // Two sessions see the same slow snapshot. The router changes after it was taken.
+    const [first, peer] = await Promise.all([retry(0), retry(1), started.promise]);
+    for (const result of [first, peer]) assert.equal(result.sessions[0].servers[0].tools[0].rawName, 'original');
+    assert.equal(router.lists, 2);
+    const [later, alsoLater] = await Promise.all([retry(0), retry(1)]);
+    assert.ok(later.ok && alsoLater.ok);
+    assert.equal(router.lists, 2);
+    release.resolve();
+    await until(() => router.lists === 3, 'one trailing read after a second explicit refresh');
+    await until(() => !tools.has('mcp__example__original'), 'registration revoked by the later response');
+    await assert.rejects(old.execute({}, {}), /request not sent/);
+    assert.deepEqual((await app.status()).sessions.map(s => s.servers[0].tools[0].rawName), ['current', 'current']);
+    assert.deepEqual([router.starts, router.lists, router.calls], [1, 3, []]);
+  });
+
+test('concurrent manual requests share one foreground read across sessions', async t => {
+  const dir = project(t);
+  const router = await httpRouter(t, { list: n => page(n === 1 ? 'old' : 'new') });
+  writeConfig(dir, { url: router.url });
+  const app = mount(t, [dir, dir]);
+  assert.equal((await app.wait('connected')).tools[0].rawName, 'old');
+  const results = await Promise.all([0, 1].map(i => app.status(`?sessionId=${i}&retryFailed=1`)));
+  assert.deepEqual(results.map(r => r.sessions[0].servers[0].tools[0].rawName), ['new', 'new']);
+  assert.deepEqual([router.starts, router.lists, router.calls], [1, 2, []]);
+});
+
+test('a draining HTTP generation cannot consume the new session’s queued catalog refresh',
+  { timeout: 15000 }, async t => {
+    const dir = project(t);
+    const slow = Promise.withResolvers(), reply = Promise.withResolvers();
+    const stale = Promise.withResolvers(), releaseOld = Promise.withResolvers(), releaseNew = Promise.withResolvers();
+    const success = { content: [{ type: 'text', text: 'accepted' }] };
+    const router = await httpRouter(t, {
+      async list(n) {
+        if (n === 1) return { result: { tools: ['slow', 'expire'].map(name => ({ name, inputSchema: { type: 'object' } })) } };
+        if (n === 2) {
+          stale.resolve();
+          await releaseOld.promise;
+          return page('late');
+        }
+        if (n === 3) return page('live');
+        if (n === 4) {
+          await releaseNew.promise;
+          return page('intermediate');
+        }
+        return page('current');
+      },
+      async call(name) {
+        if (name === 'expire') return { status: 404 };
+        slow.resolve();
+        await reply.promise;
+        return { result: success };
+      },
+    });
+    t.after(() => { releaseOld.resolve(); releaseNew.resolve(); reply.resolve(); });
+    // Observe the real SDK promises so the late response is processed first.
+    const reads = t.mock.method(Client.prototype, 'listTools');
+    writeConfig(dir, { url: router.url });
+    const app = mount(t, [dir, dir], { defaultToolLoading: 'eager', rescanIntervalMs: 60000 });
+    await app.wait('connected');
+    const invoke = (i, tool) => app.agents[i].definitions.get(`mcp__example__${tool}`).execute({}, {});
+    const refresh = () => app.status('?sessionId=1&retryFailed=1');
+    const accepted = Promise.allSettled([invoke(0, 'slow')]);
+    await slow.promise;
+    const first = refresh();
+    await stale.promise;
+    const oldRead = reads.mock.calls[1].result;
+    await assert.rejects(invoke(1, 'expire'), /outcome unknown/);
+    assert.equal((await app.wait('connected')).tools[0].rawName, 'live');
+    await first;
+    await refresh();
+    await refresh();
+    assert.equal(router.lists, 4);
+    releaseOld.resolve();
+    await Promise.allSettled([oldRead]);
+    releaseNew.resolve();
+    await until(async () => (await app.server()).tools[0]?.rawName !== 'live', 'catalog handoff');
+    reply.resolve();
+    assert.deepEqual(await accepted, [{ status: 'fulfilled', value: success }]);
+    assert.deepEqual(router.calls, ['slow', 'expire']);
+    assert.equal(router.starts, 2);
+    assert.deepEqual(reads.mock.calls.map(c => c.this === reads.mock.calls[0].this ? 'old' : 'new'),
+      ['old', 'old', 'new', 'new', 'new']);
+    assert.deepEqual((await app.status()).sessions.map(s => s.servers[0].tools.map(tool => tool.rawName)),
+      [['current'], ['current']]);
+  });

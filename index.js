@@ -202,6 +202,7 @@ export function apply(ctx, rawConfig = {}) {
       status: 'connecting', // connecting | connected | reconnecting | failed | sleeping
       error: null,
       attempt: 0,
+      nextAttempt: 0,
       connectedAt: 0,
       sleepingAt: 0,
       tools: new Map(), // raw name -> options shared by sessions with the same contract
@@ -220,6 +221,7 @@ export function apply(ctx, rawConfig = {}) {
       draining: new Set(),
       waking: null,
       refreshing: null,
+      manualRefresh: null,
       retryTimer: null,
       nextRetryAtMs: 0,
       lastAutoRetryAt: 0,
@@ -248,6 +250,9 @@ export function apply(ctx, rawConfig = {}) {
   // Serialize normal closes. An expired HTTP session stops accepting new calls,
   // but other requests that the server already accepted may still have replies.
   function closePoolConnection(pool, detachOnlyIfCurrent = null, preserveReplies = false) {
+    // A close can precede the pending list rejection. Remember unfinished
+    // work before disconnect or idle release clears the per-connection flags.
+    if (pool.everConnected && (pool.refreshing || pool.listChanged)) pool.catalogStale = true;
     const task = pool.closeChain.then(async () => {
       const client = pool.client;
       const transport = pool.transport;
@@ -262,6 +267,7 @@ export function apply(ctx, rawConfig = {}) {
       pool.listDelay = CATALOG_COOLDOWN_MS;
       pool.listChanged = false;
       pool.refreshing = null;
+      pool.manualRefresh = null;
       const pending = pool.requests;
       pool.requests = new Set();
       if (preserveReplies && pending.size && !pool.retired) {
@@ -297,10 +303,13 @@ export function apply(ctx, rawConfig = {}) {
           signal, timeout: Math.min(30000, budgetMs), cacheMode: 'refresh',
         });
       } catch (err) {
-        if (pool.listChanged && !transportFailure(pool, client, err)) continue;
+        if (pool.client === client && pool.listChanged && !transportFailure(pool, client, err)) continue;
         throw err;
       }
       signal.throwIfAborted();
+      // A detached HTTP client may still be draining accepted business calls.
+      // Its late list must not consume a refresh queued for the new client.
+      if (pool.client !== client) throw new Error('connection superseded during tool discovery');
       if (!pool.listChanged) return buildToolMap(pool, page.tools);
     }
     throw new Error('MCP tool list changed during every read');
@@ -356,6 +365,17 @@ export function apply(ctx, rawConfig = {}) {
     pool.nextRetryAtMs = 0;
   }
 
+  // Discovery can succeed just before a process exits. Both startup errors
+  // and short-lived connections consume the same budget until stable or idle.
+  // Step zero is the fast first retry reserved for a dropped connection.
+  function advanceBackoff(pool, wasConnected) {
+    const now = Date.now();
+    if (wasConnected && now - pool.connectedAt >= BACKOFF_MS.at(-1)) pool.nextAttempt = 0;
+    pool.attempt = Math.max(wasConnected ? 0 : 1, pool.nextAttempt);
+    pool.nextAttempt = pool.attempt + 1;
+    pool.lastAutoRetryAt = now;
+  }
+
   function schedulePoolRetry(pool, delayMs) {
     if (pool.retired || pool.closing || disposed || pool.subscribers.size === 0) return;
     if (pool.retryTimer || pool.waking || !delayMs) return;
@@ -367,11 +387,11 @@ export function apply(ctx, rawConfig = {}) {
     pool.retryTimer.unref?.();
   }
 
-  async function doOpenPool(pool) {
+  async function doOpenPool(pool, wake) {
     const sdk = await getSdk();
     await pool.closeChain;
-    if (pool.client || pool.transport) await closePoolConnection(pool);
-    if (pool.retired || disposed || !pool.subscribers.size) {
+    if (pool.waking === wake && (pool.client || pool.transport)) await closePoolConnection(pool);
+    if (pool.waking !== wake || pool.retired || disposed || !pool.subscribers.size) {
       throw new Error(`MCP pool ${pool.serverName} is closed`);
     }
 
@@ -421,13 +441,15 @@ export function apply(ctx, rawConfig = {}) {
         startup + 5000,
         `${config.transport === 'stdio' ? 'process startup' : 'HTTP connect'} timed out`,
       );
-      if (generationAbort.signal.aborted || pool.client !== client || pool.retired) {
+      if (pool.waking !== wake || generationAbort.signal.aborted || pool.client !== client || pool.retired) {
         throw new Error('connection superseded during startup');
       }
-      const nextMap = await readToolMap(pool, client, 35000);
-      if (generationAbort.signal.aborted || pool.client !== client || pool.retired) {
+      pool.refreshing = readToolMap(pool, client, 35000);
+      const nextMap = await pool.refreshing;
+      if (pool.waking !== wake || generationAbort.signal.aborted || pool.client !== client || pool.retired) {
         throw new Error('connection superseded during tool discovery');
       }
+      pool.refreshing = null;
       const rawInstr = (client.getInstructions?.() || '').trimEnd();
 
       if (rawInstr !== pool.instructionsRaw) pool.prompt = null;
@@ -436,7 +458,7 @@ export function apply(ctx, rawConfig = {}) {
       pool.status = 'connected';
       pool.error = null;
       pool.connectedAt = Date.now();
-      pool.lastUsedAt = Date.now();
+      if (!pool.everConnected) pool.lastUsedAt = pool.connectedAt;
       pool.everConnected = true;
       pool.sleepingAt = 0;
       pool.attempt = 0;
@@ -455,24 +477,29 @@ export function apply(ctx, rawConfig = {}) {
   function ensurePoolLive(pool) {
     if (pool.retired || disposed) return Promise.reject(new Error(`MCP server ${pool.serverName} connection pool is closed`));
     if (pool.status === 'connected' && pool.client && !pool.client.transport?.closed) return Promise.resolve(pool.client);
-    if (pool.waking) return pool.waking;
+    if (pool.waking) return pool.waking.promise;
     clearPoolRetryTimer(pool);
     pool.status = pool.everConnected ? 'reconnecting' : 'connecting';
     pool.error = null;
-    pool.waking = doOpenPool(pool).catch((err) => {
+    // Idle release can cancel background recovery. Never let its rejection
+    // mark a sleeping pool failed or clear a newer explicit wake.
+    const wake = {};
+    pool.waking = wake;
+    wake.promise = doOpenPool(pool, wake).catch((err) => {
+      if (pool.waking !== wake) return;
       const reason = redactSecretText(errText(err));
       if (!pool.retired && !disposed) {
         pool.status = 'failed';
         pool.error = reason;
-        pool.attempt++;
-        pool.lastAutoRetryAt = Date.now();
+        advanceBackoff(pool, false);
       }
       throw new Error(reason);
     }).finally(() => {
+      if (pool.waking !== wake) return;
       pool.waking = null;
       if (pool.status === 'failed') schedulePoolRetry(pool, BACKOFF_MS[pool.attempt - 1]);
     });
-    return pool.waking;
+    return wake.promise;
   }
 
   function startBackgroundConnect(pool) {
@@ -483,14 +510,12 @@ export function apply(ctx, rawConfig = {}) {
 
   function handlePoolLost(pool, reason, clientRef, failure) {
     if (pool.retired || disposed || pool.status !== 'connected' || pool.client !== clientRef) return;
-    // The transport can close before the pending list rejects. Preserve the
-    // warning across retries until a complete catalog has been published.
-    if (pool.refreshing) pool.catalogStale = true;
-    pool.status = 'reconnecting';
+    advanceBackoff(pool, true);
+    const delay = pool.attempt ? BACKOFF_MS[pool.attempt - 1] : 1000;
+    pool.status = delay ? 'reconnecting' : 'failed';
     pool.error = reason;
-    pool.lastAutoRetryAt = Date.now();
     closePoolConnection(pool, clientRef, failure === 'session').then(() => {
-      if (pool.status === 'reconnecting') schedulePoolRetry(pool, 1000);
+      if (pool.status === 'reconnecting') schedulePoolRetry(pool, delay);
     }).catch((err) => safeWarn(`magpie-project-mcp: disconnect failed: ${errText(err)}`));
   }
 
@@ -760,12 +785,15 @@ export function apply(ctx, rawConfig = {}) {
     if (!requested.size) throw new Error(`${publicToolName(name, 'load_tools')} requires at least one tool name`);
 
     pool.lastUsedAt = Date.now();
+    pool.inFlight++;
     try {
       await waitForPool(pool, signal);
     } catch (err) {
       checkLoader();
       const cleanError = redactSecretText(errText(err));
       throw new Error(`MCP server ${name} is currently unreachable (auto-reconnect failed): ${cleanError}`);
+    } finally {
+      pool.inFlight--;
     }
     checkLoader();
 
@@ -1226,12 +1254,17 @@ export function apply(ctx, rawConfig = {}) {
     if (options.idleReleaseMs <= 0 || disposed) return;
     for (const pool of [...pools.values()]) {
       if (pool.retired || pool.closing || pool.meta.toolLoading === 'eager') continue;
-      if (pool.status !== 'connected' || pool.waking) continue;
+      // Only explicit waiters and calls keep a previously live service awake.
+      if (!pool.everConnected || pool.status === 'sleeping') continue;
       if ((pool.inFlight || 0) > 0) continue;
-      if (Date.now() - (pool.lastUsedAt || Date.now()) < options.idleReleaseMs) continue;
+      if (Date.now() - pool.lastUsedAt < options.idleReleaseMs) continue;
       // Claim sleeping transition synchronously; closePoolConnection serializes on closeChain.
       pool.status = 'sleeping';
+      pool.waking = null;
       pool.sleepingAt = Date.now();
+      clearPoolRetryTimer(pool);
+      pool.attempt = 0;
+      pool.nextAttempt = 0;
       pool.error = null;
       await closePoolConnection(pool);
       if (!pool.retired && pool.client === null && pool.status === 'sleeping') {
@@ -1254,19 +1287,29 @@ export function apply(ctx, rawConfig = {}) {
 
   async function refreshPools(scope) {
     const now = Date.now();
-    const lists = [];
+    const lists = new Map();
     for (const pool of scope) {
       if (pool.retired || pool.waking || !pool.subscribers.size) continue;
       if (pool.status === 'connected') {
-        // A router can gain tools without changing its project file or sending a notification.
-        lists.push(schedulePoolToolsRefresh(pool, pool.client));
+        // Concurrent panel requests share one read. If that read is already
+        // in the background, a new click needs a fresh snapshot after it.
+        if (pool.refreshing && pool.manualRefresh !== pool.refreshing) pool.listChanged = true;
+        pool.manualRefresh = schedulePoolToolsRefresh(pool, pool.client);
+        lists.set(pool, pool.manualRefresh);
       } else if ((pool.status === 'failed' || pool.status === 'reconnecting') && now - pool.lastManualRetryAt >= 2000) {
         pool.lastManualRetryAt = now;
         startBackgroundConnect(pool);
       }
     }
     // Slow lists can finish in the background. Never wake an idle pool or call a business tool.
-    if (lists.length) await withTimeout(Promise.all(lists), 2000, null);
+    if (!lists.size) return;
+    try {
+      await withTimeout(Promise.all(lists.values()), 2000, null);
+    } finally {
+      for (const [pool, reading] of lists) {
+        if (pool.manualRefresh === reading) pool.manualRefresh = null;
+      }
+    }
   }
 
   // Only exhausted pools use the slow recovery path. Never race a pending retry.
