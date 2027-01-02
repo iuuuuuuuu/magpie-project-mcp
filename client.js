@@ -67,7 +67,7 @@ window.__ModuleLoader__.load({
       'summary.project': '项目',
       'summary.asleep': '休眠中保留',
       'summary.projectTools': '项目工具',
-      'summary.bySession': '共享连接只计一次，已加载工具按会话统计。',
+      'summary.bySession': '已连接和休眠按连接去重，异常和已加载工具按会话统计。',
       'summary.preview': '仅预览',
       'scope.dsh': 'DSH 已连接',
       'scope.project': '项目服务',
@@ -152,7 +152,7 @@ window.__ModuleLoader__.load({
       'summary.project': 'Project',
       'summary.asleep': 'Kept while sleeping',
       'summary.projectTools': 'Project tools',
-      'summary.bySession': 'Shared connections count once. Loaded tools are counted per session.',
+      'summary.bySession': 'Connected and sleeping servers count once per connection. Issues and loaded tools count per session.',
       'summary.preview': 'Preview only',
       'scope.dsh': 'Connected in DSH',
       'scope.project': 'Project servers',
@@ -254,27 +254,38 @@ window.__ModuleLoader__.load({
         'serverName', 'rawKey', 'target', 'sourceFile', 'transport', 'status', 'error',
         'instructions', 'magpieHub', 'loadingMode', 'toolCount', 'loadedToolCount', 'catalogStale',
       ];
-      function sameList(a, b, equal) {
+      function sameList(a, b, equal, pairs) {
         if (a === b) return true;
         if (!a || !b || a.length !== b.length) return false;
-        return a.every((item, i) => equal(item, b[i]));
+        return a.every((item, i) => equal(item, b[i], pairs));
       }
       function sameTool(a, b) {
         return a.rawName === b.rawName && a.fullName === b.fullName &&
           a.loaded === b.loaded && a.description === b.description;
       }
-      function sameServer(a, b) {
+      function sameTools(a, b, pairs) {
+        if (!pairs || !a?.length || !b) return sameList(a, b, sameTool);
+        // A shared catalog can split between polls. Only reuse a comparison
+        // for the exact pair of lists, never just the old list or server name.
+        const matches = pairs.get(a);
+        if (matches?.has(b)) return true;
+        if (!sameList(a, b, sameTool)) return false;
+        if (matches) matches.add(b);
+        else pairs.set(a, new Set([b]));
+        return true;
+      }
+      function sameServer(a, b, pairs) {
         return serverKeys.every(k => a[k] === b[k]) &&
           !!a.nextRetryAtMs === !!b.nextRetryAtMs && (a.attempt > 0) === (b.attempt > 0) &&
           sameList(a.nameConflicts, b.nameConflicts, Object.is) &&
-          sameList(a.tools, b.tools, sameTool);
+          sameTools(a.tools, b.tools, pairs);
       }
-      function sameSession(a, b) {
+      function sameSession(a, b, pairs) {
         return a.sessionId === b.sessionId && a.cwd === b.cwd &&
           (a.preview === true) === (b.preview === true) &&
           (a.configError === true) === (b.configError === true) &&
           summaryKeys.every(k => a.summary?.[k] === b.summary?.[k]) &&
-          sameList(a.servers, b.servers, sameServer);
+          sameList(a.servers, b.servers, sameServer, pairs);
       }
 
       function createGroup(key) {
@@ -298,10 +309,11 @@ window.__ModuleLoader__.load({
         function unchanged(summaryOnly, data, error) {
           if (state.loading || state.error !== error) return false;
           if (error) return true; // The same failure retains the same last good snapshot.
+          const pairs = !key && !summaryOnly && data.sessions.length > 1 ? new Map() : null;
           return summaryData === summaryOnly &&
             state.data.connections?.connected === data.connections?.connected &&
             state.data.connections?.sleeping === data.connections?.sleeping &&
-            sameList(state.data.sessions, data.sessions, sameSession);
+            sameList(state.data.sessions, data.sessions, sameSession, pairs);
         }
 
         function schedule() {
@@ -421,7 +433,8 @@ window.__ModuleLoader__.load({
         style: {
           display: 'inline-flex', alignItems: 'center', gap: 4,
           padding: '1px 7px', borderRadius: 999, fontSize: 11, lineHeight: '17px',
-          color: color || C.muted,
+          // Status colors are accents; small text needs the theme's label contrast.
+          color: C.text,
           background: 'color-mix(in srgb, ' + (color || C.muted) + ' 11%, transparent)',
           border: '1px solid color-mix(in srgb, ' + (color || C.muted) + ' 24%, transparent)',
           whiteSpace: 'nowrap', flexShrink: 0,
@@ -624,14 +637,54 @@ window.__ModuleLoader__.load({
       return names.length ? { groups, names } : null;
     }
 
+    // Use the unfiltered project snapshot so searching never reassigns a label.
+    // Only duplicate directories need titles from the local DSH session list.
+    function sessionLabels(sessions, byId) {
+      const labels = new Map();
+      const directories = new Map();
+      for (const { cwd, sessionId } of sessions || []) {
+        if (!directories.has(cwd)) directories.set(cwd, []);
+        directories.get(cwd).push(sessionId);
+      }
+      for (const ids of directories.values()) {
+        if (ids.length < 2) continue;
+        const titles = new Map(), suffixes = new Map();
+        for (const id of ids) {
+          const title = byId?.[id]?.displayTitle?.trim();
+          const suffix = id.slice(-8);
+          labels.set(id, title);
+          titles.set(title, (titles.get(title) || 0) + 1);
+          suffixes.set(suffix, (suffixes.get(suffix) || 0) + 1);
+        }
+        for (const id of ids) {
+          const title = labels.get(id);
+          if (title && titles.get(title) === 1) continue;
+          const suffix = id.slice(-8);
+          labels.set(id, (title ? title + ' · ' : '') + '#' + (suffixes.get(suffix) > 1 ? id : suffix));
+        }
+        // A literal title can itself match another session's generated label.
+        if (new Set(ids.map(id => labels.get(id))).size !== ids.length) {
+          for (const id of ids) labels.set(id, '#' + id);
+        }
+      }
+      return labels;
+    }
+
+    function sameSessionLabels(a, b) {
+      if (a === b) return true;
+      if (!a || !b || a.size !== b.size) return false;
+      for (const [id, label] of a) if (b.get(id) !== label) return false;
+      return true;
+    }
+
     // A host hit does not suppress the empty project state in the default view.
     function selectView(data, host, scopeAll, filter, search, error) {
       const needle = search.trim().toLowerCase();
       const showHost = filter === 'all' || filter === 'connected';
       const connected = showHost && host?.servers
         ? host.servers.filter(s => s.name.toLowerCase().includes(needle)) : [];
-      const blocks = (data?.sessions || []).map((session, i) => ({
-        session, i, matches: matchingServers(session, filter, needle),
+      const blocks = (data?.sessions || []).map(session => ({
+        session, matches: matchingServers(session, filter, needle),
         warning: !!(session.configError || session.summary?.staleCatalogs || session.summary?.nameConflicts),
       }))
         .filter(b => b.matches.length || b.warning || b.session.preview)
@@ -679,7 +732,7 @@ window.__ModuleLoader__.load({
 
     function toolStatusFor(server) {
       const names = server.nameConflicts && new Set(server.nameConflicts);
-      const loaderBlocked = names?.has('mcp__' + server.serverName + '__load_tools');
+      const loaderBlocked = server.loadingMode !== 'eager' && names?.has('mcp__' + server.serverName + '__load_tools');
       return tool => {
         if (tool.loaded) return 'tool.loaded';
         if (names?.has(tool.fullName)) return 'tool.nameConflict';
@@ -757,9 +810,9 @@ window.__ModuleLoader__.load({
           retained.length > 4 ? h('button', { type: 'button', onClick: () => setOpen(true),
             title: t('expand'), style: choiceStyle(false) }, '+' + (retained.length - 4)) : null,
         ) : null,
-        server.error ? h('div', { style: { ...noteStyle, color: C.err, whiteSpace: 'pre-wrap' } }, server.error) : null,
-        server.catalogStale ? h('div', { role: 'status', style: { ...noteStyle, color: C.warn } }, t('catalogStale')) : null,
-        retry ? h('div', { style: { ...noteStyle, color: C.warn } }, t(retry)) : null,
+        server.error ? h('div', { style: { ...errorStyle, whiteSpace: 'pre-wrap' } }, server.error) : null,
+        server.catalogStale ? h('div', { role: 'status', style: warningStyle }, t('catalogStale')) : null,
+        retry ? h('div', { style: warningStyle }, t(retry)) : null,
         sources ? h('div', { style: { marginTop: 8 } },
           h('div', { style: { ...noteStyle, marginBottom: 4 } },
             t('label.sources') + ' ' + sources.names.length + ' · ' + t('hint.sources')),
@@ -786,6 +839,8 @@ window.__ModuleLoader__.load({
 
     const wrapStyle = { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 };
     const noteStyle = { color: C.muted, fontSize: 11.5, lineHeight: 1.5, marginTop: 4, overflowWrap: 'anywhere' };
+    const warningStyle = { ...noteStyle, color: C.text, borderInlineStart: '2px solid ' + C.warn, paddingInlineStart: 6 };
+    const errorStyle = { ...warningStyle, borderInlineStart: '2px solid ' + C.err };
 
     function choiceStyle(active) {
       return {
@@ -813,7 +868,7 @@ window.__ModuleLoader__.load({
 
     // Use all affected servers in this session, not just the current filter hits.
     function NameConflicts({ session, t }) {
-      return h('div', { role: 'status', style: { ...noteStyle, color: C.warn, marginBottom: 6 } },
+      return h('div', { role: 'status', style: { ...warningStyle, marginBottom: 6 } },
         h(Badge, { text: warningCount(session, 'nameConflicts', t), color: C.warn }),
         ' ', t('hint.nameConflicts'),
         h('div', { style: { maxHeight: 'min(22vh, 128px)', overflowY: 'auto' } },
@@ -824,13 +879,17 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function StatusBody({ propsSessionId, t }) {
+    function StatusBody({ propsSessionId, t, useSessions = select => select() }) {
       const [scopeAll, setScopeAll] = React.useState(!propsSessionId);
       const [search, setSearch] = React.useState('');
       const [filter, setFilter] = React.useState('all');
       const effectiveId = scopeAll ? undefined : propsSessionId;
       const { data, countData = data, error, loading, refreshing, refresh } = useMcpStatus(effectiveId, 3000);
       const host = useHostConnections();
+      const labels = useSessions(
+        state => scopeAll && data ? sessionLabels(data.sessions, state?.byId) : null,
+        sameSessionLabels,
+      );
       const counts = summarize(countData, host);
       const connections = connectionLabels(counts, host, error, t).join(' · ');
       const { needle, connected, blocks, filtered, empty, showHost } = selectView(data, host, scopeAll, filter, search, error);
@@ -866,15 +925,16 @@ window.__ModuleLoader__.load({
           scopeAll ? h('span', { style: noteStyle }, t('summary.bySession')) : null,
         ),
         filter === 'loaded' ? h('div', { style: noteStyle }, t('hint.loaded')) : null,
-        error ? h('div', { role: 'status', style: { ...noteStyle, color: C.err } }, readWarning(error, data, t, countData)) : null,
-        showHost && host?.error ? h('div', { role: 'status', style: { ...noteStyle, color: C.warn } }, t('scope.dshError')) : null,
+        error ? h('div', { role: 'status', style: errorStyle }, readWarning(error, data, t, countData)) : null,
+        showHost && host?.error ? h('div', { role: 'status', style: warningStyle }, t('scope.dshError')) : null,
         h('div', { style: { overflowY: 'auto', minHeight: 0, paddingRight: 3, flex: 1 } },
           connected.length ? h(HostServers, { servers: connected, total: host.servers.length, t }) : null,
           busy ? h('div', { role: 'status', style: noteStyle }, t(loading ? 'loading' : 'scope.dshLoading')) : null,
-          blocks.map(({ session, i, matches }) => h('section', { key: session.sessionId, style: { marginBottom: 12 } },
+          blocks.map(({ session, matches }) => h('section', { key: session.sessionId, style: { marginBottom: 12 } },
             h('div', { style: { ...wrapStyle, fontSize: 12, marginBottom: 6 } },
               h('strong', { title: session.cwd, style: { overflowWrap: 'anywhere' } },
-                scopeAll ? (i + 1) + '. ' + (session.cwd || t('scope.project')) : t('scope.project')),
+                (scopeAll && session.cwd) || t('scope.project'),
+                labels?.has(session.sessionId) ? ' · ' + labels.get(session.sessionId) : null),
               scopeAll && session.sessionId === propsSessionId ? h(Badge, { text: t('scope.current'), color: C.brand }) : null,
               session.preview ? h(Badge, { text: t('summary.preview') }) : null,
               session.summary?.staleCatalogs ? h(Badge, { text: warningCount(session, 'staleCatalogs', t), color: C.warn }) : null,
@@ -883,7 +943,7 @@ window.__ModuleLoader__.load({
             ),
             session.preview ? h('div', { style: noteStyle }, t('preview')) : null,
             session.configError && error !== 'configError'
-              ? h('div', { role: 'status', style: { ...noteStyle, color: C.warn } }, t('configError')) : null,
+              ? h('div', { role: 'status', style: warningStyle }, t('configError')) : null,
             session.summary?.nameConflicts ? h(NameConflicts, { session, t }) : null,
             matches.map(({ server, tools, defaultOpen, detailsOnly }) => h(ServerCard, {
               // Explicit view changes reset an old disclosure; polling does not.
@@ -938,7 +998,7 @@ window.__ModuleLoader__.load({
       try { action(); } finally { restoringFocus = false; }
     }
 
-    function McpModal({ onClose, sessionId, t }) {
+    function McpModal({ onClose, sessionId, t, useSessions }) {
       const dialogRef = React.useRef(null);
       React.useLayoutEffect(() => {
         const dialog = dialogRef.current;
@@ -972,7 +1032,7 @@ window.__ModuleLoader__.load({
             }, '✕'),
           ),
           h('div', { style: { padding: 14, display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 } },
-            h(StatusBody, { propsSessionId: sessionId, t }),
+            h(StatusBody, { key: typeof useSessions, propsSessionId: sessionId, t, useSessions }),
           ),
         ),
       );
@@ -1063,7 +1123,7 @@ window.__ModuleLoader__.load({
               servers?.length ? h('span', { style: { ...note, display: '-webkit-box', WebkitBoxOrient: 'vertical',
                 WebkitLineClamp: 2, overflow: 'hidden' } }, servers.map(s => s.name).join(' · ')) : null,
               detail ? h('span', { style: note }, detail) : null,
-              warning ? h('span', { style: { ...note, color: C.warn } }, warning) : null,
+              warning ? h('span', { style: { ...note, color: C.text } }, warning) : null,
             )),
           ),
         ),
@@ -1146,10 +1206,10 @@ window.__ModuleLoader__.load({
       for (const notify of dialogListeners) notify();
     }
     const closeDialog = () => setDialogSession(null);
-    function DialogHost({ t }) {
+    function DialogHost({ t, useSessions }) {
       const sessionId = React.useSyncExternalStore(subscribeDialog, () => dialogSession);
       return sessionId === null ? null
-        : h(McpModal, { key: sessionId, onClose: closeDialog, sessionId, t: t || fallbackT });
+        : h(McpModal, { key: sessionId, onClose: closeDialog, sessionId, t: t || fallbackT, useSessions });
     }
 
     function EnvironmentRow({ sessionId, presentation, dismissOverlay, t = fallbackT }) {

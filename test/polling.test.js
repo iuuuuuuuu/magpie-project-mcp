@@ -359,6 +359,70 @@ test('details ignore background activity but reflect tool, source and server cha
   off();
 });
 
+test('all-session polling compares each shared catalog pair once without hiding splits or later changes', async t => {
+  const { poller, requests, tick } = setup(t);
+  const catalog = Array.from({ length: 48 }, (_, i) => ({
+    rawName: `tool_${i}`, fullName: `mcp__files__tool_${i}`, description: 'original', loaded: false,
+  }));
+  let body = { ok: true, catalogs: [catalog], sessions: Array.from({ length: 32 }, (_, i) => ({
+    sessionId: String(i), summary: { totalTools: 48, loadedTools: i ? 0 : 1 },
+    servers: [{ serverName: 'files', catalogIndex: 0, loadedNames: i ? [] : [catalog.at(-1).rawName] }],
+  })) };
+  const fetchStart = script.indexOf('async function fetchStatus(');
+  assert.ok(fetchStart > 0 && fetchStart < start);
+  const read = runInNewContext(`(${script.slice(fetchStart, start)})`, {
+    API: '/status', fetch: async () => Response.json(body),
+  });
+  const tools = (data, i) => data.sessions.at(i).servers[0].tools;
+  const updates = [];
+  t.after(poller.subscribe('', 3000, ({ data }) => { if (data) updates.push(data); }));
+  let round = 0;
+  async function receive(data) {
+    if (round) await tick(3000);
+    requests[round++].resolve(data);
+    await tick();
+  }
+
+  const first = await read(), again = await read();
+  await receive(first);
+  assert.equal(tools(first, 0)[0].loaded, true);
+  assert.equal(tools(first, 1).at(-1).loaded, false);
+  assert.notEqual(tools(first, 1), tools(again, 1));
+  // Count actual row visits after parsing, without timing the test or patching Array globally.
+  const lists = new Set(again.sessions.map(s => s.servers[0].tools));
+  assert.equal(lists.size, 2); // The first session has a private loaded-first overlay.
+  let visits = 0;
+  for (const list of lists) list.forEach((row, i) => {
+    Object.defineProperty(list, i, { get() { visits++; return row; } });
+  });
+  await receive(again);
+  const unchangedVisits = visits;
+
+  // One previous list now corresponds to two new lists. Only the second differs.
+  body.catalogs.push(structuredClone(catalog));
+  body.catalogs[1].at(-1).description = 'split';
+  for (const session of body.sessions.slice(-2)) session.servers[0].catalogIndex = 1;
+  await receive(await read());
+  const repeated = await read();
+  await receive(repeated);
+  // Reuse the unreported response to catch a comparison cache surviving into the next poll.
+  tools(repeated, -1).at(-1).description = 'later';
+  await receive(repeated);
+
+  // Legacy responses carry separate arrays even when the contents are identical.
+  body = JSON.parse(JSON.stringify(repeated));
+  tools(body, -1).at(-1).description = 'legacy';
+  await receive(await read());
+  await receive(await read());
+  tools(body, -2).at(-1).description = 'independent';
+  await receive(await read());
+  assert.deepEqual(updates.map(data => [1, -2, -1].map(i => tools(data, i).at(-1).description)), [
+    ['original', 'original', 'original'], ['original', 'split', 'split'], ['original', 'later', 'later'],
+    ['original', 'later', 'legacy'], ['original', 'independent', 'legacy'],
+  ]);
+  assert.equal(unchangedVisits, 2 * 48);
+});
+
 test('slow polls retain good data, suppress duplicate timeouts and publish recovery', async (t) => {
   const { poller, requests, tick } = setup(t);
   const updates = [];

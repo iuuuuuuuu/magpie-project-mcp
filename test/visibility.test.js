@@ -13,10 +13,12 @@ assert.ok(dictStart > 0 && dictEnd > dictStart);
 assert.ok(start > 0 && end > start);
 const {
   zh, en, summarize, connectionValues, connectionLabels, summaryMaxHeight, placeSummary,
+  sessionLabels, sameSessionLabels,
   matchingServers, groupSources, selectView, hasFullName, warningCount, projectWarning, readWarning, toolStatusFor,
 } = runInNewContext(
   script.slice(dictStart, dictEnd) + script.slice(start, end) +
   '({ zh, en, summarize, connectionValues, connectionLabels, summaryMaxHeight, placeSummary, ' +
+  'sessionLabels, sameSessionLabels, ' +
   'matchingServers, groupSources, selectView, hasFullName, warningCount, projectWarning, readWarning, toolStatusFor })',
 );
 
@@ -39,6 +41,78 @@ test('compact and full views count shared pools once, same-named DSH separately,
     assert.deepEqual({ ...counts }, { dsh: 1, project: 1, sleeping: 1, tools: 6, loaded: 3, retained: 1, abnormal: 0 });
   }
 });
+
+test('shared reconnect attempts count affected sessions, unlike connected and sleeping pools', () => {
+  const sessions = ['a', 'b'].map(sessionId => ({
+    sessionId, summary: { ...summary, reconnectingServers: 1 },
+    servers: [active, idle, { serverName: 'shared', status: 'reconnecting' }],
+  }));
+  const data = { sessions, connections: { connected: 1, sleeping: 1 } };
+  const counts = summarize(data, null);
+  assert.deepEqual([counts.project, counts.sleeping, counts.abnormal, counts.loaded], [1, 1, 2, 4]);
+  assert.deepEqual(Array.from(selectView(data, null, true, 'abnormal', '').blocks, b => b.session.sessionId), ['a', 'b']);
+  assert.match(zh['summary.bySession'], /已连接.*休眠.*去重.*异常.*已加载.*按会话/);
+  assert.match(en['summary.bySession'], /connected.*sleeping.*once.*issues.*loaded.*per session/i);
+});
+
+test('all-session titles distinguish a shared directory across filtering, reordering and local renames', () => {
+  const a = { sessionId: 'session-11111111', cwd: '/project', servers: [idle] };
+  const b = { sessionId: 'session-22222222', cwd: '/project', servers: [active] };
+  const other = { sessionId: 'elsewhere', cwd: '/other', servers: [active] };
+  const sessions = [a, b, other];
+  const byId = {
+    [a.sessionId]: { displayTitle: '目录维护' }, [b.sessionId]: { displayTitle: 'Review' },
+    get elsewhere() { throw new Error('single-directory title must not be read'); },
+    get outside() { throw new Error('unrelated session must not be read'); },
+  };
+  const labels = sessionLabels(sessions, byId);
+  assert.deepEqual(Object.fromEntries(labels), { [a.sessionId]: '目录维护', [b.sessionId]: 'Review' });
+  assert.equal(sameSessionLabels(null, labels), false);
+  assert.ok(sameSessionLabels(labels, sessionLabels([other, b, a], byId)));
+  const { blocks } = selectView({ sessions }, null, true, 'sleeping', '');
+  assert.equal(blocks.length, 1);
+  assert.equal(labels.get(blocks[0].session.sessionId), '目录维护');
+  assert.equal(blocks[0].session.cwd, '/project');
+  assert.equal('displayTitle' in a, false);
+  byId[a.sessionId].displayTitle = 'Review';
+  const renamed = sessionLabels(sessions, byId);
+  assert.equal(sameSessionLabels(labels, renamed), false);
+  assert.deepEqual([...renamed.values()], ['Review · #11111111', 'Review · #22222222']);
+  assert.ok(sameSessionLabels(renamed, sessionLabels([b, a], byId)));
+  assert.equal(sessionLabels([a, other], byId).size, 0);
+});
+
+test('missing and duplicate titles have stable ID fallbacks even when short suffixes collide', () => {
+  const sessions = ['session-abcdef01', 'session-abcdef02'].map(sessionId => ({ sessionId, cwd: '/same' }));
+  const fallback = sessionLabels(sessions);
+  assert.deepEqual([...fallback.values()], ['#abcdef01', '#abcdef02']);
+  assert.ok(sameSessionLabels(fallback, sessionLabels(sessions.toReversed(), {})));
+  const pending = sessionLabels(sessions, { 'session-abcdef01': { displayTitle: '   ' } });
+  assert.ok(sameSessionLabels(pending, fallback));
+  const collision = sessionLabels([...sessions, { sessionId: 'other-abcdef01', cwd: '/same' }]);
+  assert.equal(new Set(collision.values()).size, 3);
+  assert.equal(collision.get('session-abcdef01'), '#session-abcdef01');
+  assert.equal(sameSessionLabels(fallback, collision), false);
+  assert.equal(sessionLabels().size, 0);
+});
+
+for (const [kind, titles] of [
+  ['a disambiguated title', ['QA', 'QA', 'QA · #11111111']],
+  ['a missing title', [undefined, 'Review', '#11111111']],
+]) {
+  test(`a title imitating ${kind} uses full IDs only in the colliding directory`, () => {
+    const ids = ['session-11111111', 'session-22222222', 'session-33333333'];
+    const sessions = ids.map(sessionId => ({ sessionId, cwd: '/project' }));
+    sessions.push({ sessionId: 'a', cwd: '/other' }, { sessionId: 'b', cwd: '/other' });
+    const byId = Object.fromEntries(ids.map((id, i) => [id, { displayTitle: titles[i] }]));
+    byId.a = { displayTitle: 'QA' };
+    byId.b = { displayTitle: 'Review' };
+    const labels = sessionLabels(sessions, byId);
+    assert.deepEqual(ids.map(id => labels.get(id)), ids.map(id => '#' + id));
+    assert.deepEqual([labels.get('a'), labels.get('b')], ['QA', 'Review']);
+    assert.ok(sameSessionLabels(labels, sessionLabels(sessions.toReversed(), byId)));
+  });
+}
 
 test('each connection count stays unknown until its own source reports, including an empty result', () => {
   const counts = (data, status) => {
@@ -265,6 +339,18 @@ test('a blocked loader affects only unloaded tools of that exact normalized serv
   assert.equal(en[statusFor(tool)], 'Not loaded: loader name conflict');
   assert.equal(statusFor({ ...tool, loaded: true }), 'tool.loaded');
   assert.equal(toolStatusFor({ ...service, nameConflicts: ['mcp__a-b__repo__load_tools'] })(tool), 'tool.onDemand');
+});
+
+test('an eager load_tools conflict belongs to that business tool, not a loader', () => {
+  const service = { serverName: 'box', nameConflicts: ['mcp__box__load_tools'] };
+  const blocked = { rawName: 'load_tools', fullName: 'mcp__box__load_tools', loaded: false };
+  const other = { rawName: 'read', fullName: 'mcp__box__read', loaded: false };
+  const eager = toolStatusFor({ ...service, loadingMode: 'eager' });
+  assert.equal(eager(blocked), 'tool.nameConflict');
+  assert.equal(eager(other), 'tool.onDemand');
+  assert.equal(eager({ ...other, loaded: true }), 'tool.loaded');
+  assert.equal(toolStatusFor({ ...service, loadingMode: 'on-demand' })(other), 'tool.loaderConflict');
+  assert.equal(toolStatusFor(service)(other), 'tool.loaderConflict');
 });
 
 test('a stale catalog stays connected, searchable and loaded without counting as a failed connection', () => {
