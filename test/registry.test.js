@@ -20,7 +20,7 @@ const outside = name => defineTool({
 
 // Registry-only prompt assembly needs no session history. Cordis owns the plugins,
 // scopes and registrations; the native root resolves and executes each captured step.
-async function setup(t) {
+async function setup(t, { list, call } = {}) {
   const ctx = new Context();
   const exits = [];
   t.after(() => {
@@ -33,7 +33,7 @@ async function setup(t) {
   await ctx.use(ToolsService);
   ctx.tools.setRoot(new NativeToolRegistry());
   const cwd = project(t);
-  const router = await httpRouter(t, { names: ['prior', 'echo', 'steady'] });
+  const router = await httpRouter(t, { names: ['prior', 'echo', 'steady'], list, call });
   writeConfig(cwd, { url: router.url });
   const agents = ['a', 'b'].map(id => {
     const agent = { id, session: { id, header: { cwd } } };
@@ -181,6 +181,45 @@ function statusReader(ctx) {
   ctx.provide('webServer', { register(handler) { route = handler; return () => { route = null; }; } });
   return query => readStatus(route, query);
 }
+
+test('both sessions validate a refreshed output schema with the same $id', async t => {
+  let kind = 'first';
+  const { ctx, router, agent, peer, mount, invoke } = await setup(t, {
+    list(n) {
+      const type = n === 1 ? 'string' : 'integer';
+      return { result: { tools: [{
+        name: 'echo', inputSchema: { type: 'object' },
+        outputSchema: { $id: 'urn:example:echo', type: 'object', required: ['kind'], properties: { kind: { type } } },
+      }] } };
+    },
+    call: () => ({ result: { content: [], structuredContent: { kind } } }),
+  });
+  const read = statusReader(ctx);
+  const unmount = await mount();
+  for (const viewer of [agent, peer]) {
+    assert.equal((await invoke(loader, { tools: ['echo'] }, viewer)).isError, false);
+  }
+  assert.equal((await invoke(echo)).value.structuredContent.kind, 'first');
+  const original = ctx.tools.get(echo, peer);
+  const { sessions: [session] } = await read(`?sessionId=${agent.id}&retryFailed=1`);
+  assert.equal(session.servers[0].sharedSubscribers, 2);
+  assert.equal(session.summary.loadedTools, 1);
+  assert.equal(session.summary.staleCatalogs ?? 0, 0);
+  assert.notEqual(ctx.tools.get(echo, peer), original);
+
+  kind = 27;
+  const valid = await invoke(echo, {}, peer);
+  kind = 'wrong';
+  const invalid = await invoke(echo);
+  assert.equal(router.starts, 1);
+  assert.equal(router.lists, 2);
+  assert.deepEqual(router.calls, ['echo', 'echo', 'echo']);
+  assert.equal(valid.isError, false, valid.error?.message);
+  assert.equal(valid.value.structuredContent.kind, 27);
+  assert.equal(invalid.isError, true);
+  assert.match(invalid.error.message, /integer/i);
+  await unmount();
+});
 
 test('exiting when the first loader appears does not subscribe to the next server', async t => {
   const { ctx, router, agent, peer, mount, invoke, detach } = await setup(t);

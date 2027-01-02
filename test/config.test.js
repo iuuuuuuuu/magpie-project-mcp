@@ -32,6 +32,33 @@ for (const [flag, value] of [['disabled', true], ['enabled', false]]) {
   });
 }
 
+test('one config read preserves distinct launch directories across joint and separate scans', async t => {
+  const dir = project(t), child = path.join(dir, 'pkg');
+  fs.mkdirSync(path.join(child, '.git'), { recursive: true });
+  const file = writeAgents(child, counter('run'));
+  // The custom path resolves cwd from the file's directory; the Agents path uses the project root.
+  const runs = [path.join(path.dirname(file), 'run'), path.join(child, 'run')];
+  for (const cwd of runs) fs.mkdirSync(cwd);
+  const sizes = name => runs.map(cwd => fs.statSync(path.join(cwd, name), { throwIfNoEntry: false })?.size ?? 0);
+  const read = t.mock.method(fs.promises, 'readFile');
+  const app = mount(t, [dir, child], {
+    ...manualOnly, defaultToolLoading: 'eager', files: ['pkg/.agents/mcp_config.json', '.agents/mcp_config.json'],
+  });
+
+  const queries = ['', refresh, '?sessionId=1&retryFailed=1', '?retryFailed=1'];
+  for (const [round, query] of queries.entries()) {
+    const { pools } = await app.status(query);
+    await Promise.all([app.wait('connected', 0), app.wait('connected', 1)]);
+    assert.equal(read.mock.calls.filter(c => c.arguments[0] === file).length, round + 1);
+    assert.deepEqual(sizes('starts'), [1, 1]);
+    assert.equal(pools, 2);
+    await app.agents[0].definitions.get('mcp__example__increment').execute({}, {});
+    assert.deepEqual(sizes('count'), [round + 1, round]);
+    await app.agents[1].definitions.get('mcp__example__increment').execute({}, {});
+    assert.deepEqual(sizes('count'), [round + 1, round + 1]);
+  }
+});
+
 test('deleting a nearer config falls back to Agents while the parent is broken, then switches to the repaired parent', async (t) => {
   const dir = project(t), child = path.join(dir, 'sub');
   fs.mkdirSync(child);

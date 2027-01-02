@@ -87,30 +87,33 @@ function getSdk() {
   sdkPromise = (async () => {
     let mod = null;
     let stdioMod = null;
+    let validators = null;
     let urlErr = null;
     try {
       const mcpClientUrl = import.meta.resolve('@deepseek-ai/dsh-mcp-client');
       const pkgRootUrl = new URL('../', mcpClientUrl);
       const hubUrl = new URL('../../', pkgRootUrl);
-      [mod, stdioMod] = await Promise.all([
+      [mod, stdioMod, validators] = await Promise.all([
         import(new URL('@modelcontextprotocol/client/dist/index.mjs', hubUrl).href),
         import(new URL('@modelcontextprotocol/client/dist/stdio.mjs', hubUrl).href),
+        import(new URL('@modelcontextprotocol/client/dist/validators/ajv.mjs', hubUrl).href),
       ]);
     } catch (err) {
       urlErr = err;
     }
     if (!mod?.Client) {
       try {
-        [mod, stdioMod] = await Promise.all([
+        [mod, stdioMod, validators] = await Promise.all([
           import('@modelcontextprotocol/client'),
           import('@modelcontextprotocol/client/stdio'),
+          import('@modelcontextprotocol/client/validators/ajv'),
         ]);
       } catch (bareErr) {
         throw new Error(`failed to load @modelcontextprotocol/client: ${errText(urlErr || bareErr)}`);
       }
     }
-    if (!mod.Client || !mod.StreamableHTTPClientTransport || !stdioMod?.StdioClientTransport) {
-      throw new Error('MCP SDK exports missing Client / StreamableHTTPClientTransport / StdioClientTransport');
+    if (!mod.Client || !mod.StreamableHTTPClientTransport || !stdioMod?.StdioClientTransport || !validators?.AjvJsonSchemaValidator) {
+      throw new Error('MCP SDK exports missing a client, transport or output validator');
     }
     // SDK 2.2 treats a repeated page with an unchanged cursor as a successful
     // end of the list. Inspect the public request result before aggregation
@@ -140,6 +143,7 @@ function getSdk() {
     }
     return {
       Client: CatalogClient,
+      AjvJsonSchemaValidator: validators.AjvJsonSchemaValidator,
       ProtocolError: mod.ProtocolError,
       SdkErrorCode: mod.SdkErrorCode,
       SdkHttpError: mod.SdkHttpError,
@@ -148,6 +152,21 @@ function getSdk() {
     };
   })();
   return sdkPromise;
+}
+
+// AJV looks up a named schema by $id before compiling it. A refreshed tool
+// can keep that ID but change its contract. Share checks only for the same
+// live schema object; calls already sent keep their original validator.
+function outputValidators({ AjvJsonSchemaValidator }) {
+  const anonymous = new AjvJsonSchemaValidator();
+  const named = new WeakMap();
+  return {
+    getValidator(schema) {
+      if (typeof schema.$id !== 'string') return anonymous.getValidator(schema);
+      if (!named.has(schema)) named.set(schema, new AjvJsonSchemaValidator().getValidator(schema));
+      return named.get(schema);
+    },
+  };
 }
 
 export function apply(ctx, rawConfig = {}) {
@@ -434,6 +453,7 @@ export function apply(ctx, rawConfig = {}) {
     const config = pool.resolved;
     const client = new sdk.Client({ name: 'dsh-mcp-client', version: '0.0.1' }, {
       capabilities: {},
+      jsonSchemaValidator: outputValidators(sdk),
       versionNegotiation: { mode: 'auto' },
       listChanged: {
         tools: {
@@ -1198,7 +1218,9 @@ export function apply(ctx, rawConfig = {}) {
             reconcileOnce(state, readDesiredServers(state.sources));
           } else {
             state.sources = result.sources;
-            const key = JSON.stringify([...result.sources.values()].map((item) => item.path));
+            // One file can be a custom path in one project and an Agents or
+            // Codex source in another. Only the file bytes are always shared.
+            const key = JSON.stringify([...result.sources.values()].map(({ path, dir }) => [path, dir]));
             if (!bySources.has(key)) bySources.set(key, readDesiredServers(result.sources));
             reconcileOnce(state, bySources.get(key));
           }
