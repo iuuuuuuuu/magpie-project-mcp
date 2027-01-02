@@ -452,7 +452,7 @@ window.__ModuleLoader__.load({
           color: C.text,
           background: 'color-mix(in srgb, ' + (color || C.muted) + ' 11%, transparent)',
           border: '1px solid color-mix(in srgb, ' + (color || C.muted) + ' 24%, transparent)',
-          whiteSpace: 'nowrap', flexShrink: 0,
+          boxSizing: 'border-box', maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere', flexShrink: 0,
         },
       }, text);
     }
@@ -587,6 +587,22 @@ window.__ModuleLoader__.load({
       if (dsh !== null) labels.push('DSH ' + dsh);
       labels.push(t('summary.project') + ' ' + project);
       return labels;
+    }
+
+    // A document portal receives keys even while the composer has focus.
+    // Some IMEs finish composition before delivering the closing keydown.
+    function createSummaryKeys() {
+      let composing = false, ended = false;
+      return {
+        compositionstart() { composing = true; },
+        compositionend() { composing = false; ended = true; },
+        keyup() { ended = false; },
+        dismisses(event) {
+          const ime = composing || ended || event.isComposing || event.keyCode === 229;
+          ended = false;
+          return !ime && !event.defaultPrevented && event.key === 'Escape';
+        },
+      };
     }
 
     // Keep the trigger reachable even when neither side fits the full card.
@@ -900,10 +916,25 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // Keep filters in view only when there is room for a usable results pane.
+    // Otherwise the entire body scrolls, including notices and empty-state actions.
+    const dialogCss = `
+      .magpie-mcp-body > * { flex: none; }
+      .magpie-mcp-body input[type="search"] { font-size: 12px; }
+      @media (pointer: coarse) {
+        .magpie-mcp-body input[type="search"] { font-size: 16px; }
+      }
+      @container magpie-mcp (min-width: 32rem) and (min-height: 20rem) {
+        .magpie-mcp-body > .magpie-mcp-results { flex: 1; min-height: 8rem; overflow-y: auto; }
+      }
+    `;
+
     function StatusBody({ propsSessionId, t, useSessions = select => select() }) {
       const [scopeAll, setScopeAll] = React.useState(!propsSessionId);
       const [search, setSearch] = React.useState('');
       const [filter, setFilter] = React.useState('all');
+      const allSessionsButton = React.useRef(null);
+      const allServersButton = React.useRef(null);
       const effectiveId = scopeAll ? undefined : propsSessionId;
       const { data, countData = data, error, loading, refreshing, refresh } = useMcpStatus(effectiveId, 3000);
       const host = useHostConnections();
@@ -916,10 +947,14 @@ window.__ModuleLoader__.load({
       const { needle, connected, blocks, filtered, empty, showHost } = selectView(data, host, scopeAll, filter, search, error);
       const busy = loading || (showHost && host?.loading);
 
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10, minHeight: 0, flex: 1 } },
+      return h('div', { className: 'magpie-mcp-body', style: {
+        display: 'flex', flexDirection: 'column', gap: 10, minHeight: 0, flex: 1, padding: 14,
+        container: 'magpie-mcp / size', overflowY: 'auto', overscrollBehavior: 'contain',
+      } },
         h('div', { style: wrapStyle },
           propsSessionId ? h('div', { style: { display: 'inline-flex', border: '1px solid ' + C.border, borderRadius: 7 } },
             [false, true].map(all => h('button', {
+              ref: all ? allSessionsButton : undefined,
               key: String(all), type: 'button', 'aria-pressed': scopeAll === all,
               onClick: () => setScopeAll(all), style: segBtnStyle(scopeAll === all, C),
             }, t(all ? 'scope.all' : 'scope.current'))),
@@ -927,7 +962,7 @@ window.__ModuleLoader__.load({
           h('input', {
             type: 'search', value: search, onChange: e => setSearch(e.target.value),
             placeholder: t('search.placeholder'), 'aria-label': t('search.placeholder'),
-            style: { flex: '1 1 185px', minWidth: 0, boxSizing: 'border-box', padding: '6px 10px', fontSize: 12,
+            style: { flex: '1 1 185px', minWidth: 0, boxSizing: 'border-box', padding: '6px 10px',
               borderRadius: 7, border: '1px solid ' + C.border, background: C.bg2, color: C.text },
           }),
           h('button', {
@@ -938,6 +973,7 @@ window.__ModuleLoader__.load({
         ),
         h('div', { role: 'group', 'aria-label': t('filter.label'), style: wrapStyle },
           ['all', 'connected', 'sleeping', 'loaded', 'abnormal'].map(key => h('button', {
+            ref: key === 'all' ? allServersButton : undefined,
             key, type: 'button', onClick: () => setFilter(key), 'aria-pressed': filter === key,
             style: choiceStyle(filter === key),
           }, t('filter.' + key), key === 'connected' ? ' · ' + connections :
@@ -948,7 +984,7 @@ window.__ModuleLoader__.load({
         filter === 'loaded' ? h('div', { style: noteStyle }, t('hint.loaded')) : null,
         error ? h('div', { role: 'status', style: errorStyle }, readWarning(error, data, t, countData)) : null,
         showHost && host?.error ? h('div', { role: 'status', style: warningStyle }, t('scope.dshError')) : null,
-        h('div', { style: { overflowY: 'auto', minHeight: 0, paddingRight: 3, flex: 1 } },
+        h('div', { className: 'magpie-mcp-results', style: { paddingRight: 3 } },
           connected.length ? h(HostServers, { servers: connected, total: host.servers.length, t }) : null,
           busy ? h('div', { role: 'status', style: noteStyle }, t(loading ? 'loading' : 'scope.dshLoading')) : null,
           blocks.map(({ session, matches }) => h('section', { key: session.sessionId, style: { marginBottom: 12 } },
@@ -975,9 +1011,11 @@ window.__ModuleLoader__.load({
           empty ? h('div', { style: { ...wrapStyle, ...noteStyle, padding: '12px 0' } },
             h('span', { role: 'status' }, t(empty)),
             filtered ? h('button', { type: 'button', style: btnStyle(C),
-              onClick: () => { setFilter('all'); setSearch(''); } }, t('filter.reset')) : null,
+              onClick: () => { setFilter('all'); setSearch(''); allServersButton.current.focus(); },
+            }, t('filter.reset')) : null,
             !scopeAll && !needle ? h('button', { type: 'button', style: btnStyle(C),
-              onClick: () => setScopeAll(true) }, t('scope.showAll')) : null,
+              onClick: () => { setScopeAll(true); allSessionsButton.current.focus(); },
+            }, t('scope.showAll')) : null,
           ) : null,
         ),
       );
@@ -1038,6 +1076,7 @@ window.__ModuleLoader__.load({
           background: C.bg1, color: C.text, borderRadius: 12, border: '1px solid ' + C.border2,
         },
       },
+        h('style', null, dialogCss),
         h('div', { style: { display: 'flex', flexDirection: 'column', height: '100%' } },
           h('div', {
             style: {
@@ -1052,9 +1091,7 @@ window.__ModuleLoader__.load({
               style: { ...btnStyle(C), padding: '3px 10px' },
             }, '✕'),
           ),
-          h('div', { style: { padding: 14, display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 } },
-            h(StatusBody, { key: typeof useSessions, propsSessionId: sessionId, t, useSessions }),
-          ),
+          h(StatusBody, { key: typeof useSessions, propsSessionId: sessionId, t, useSessions }),
         ),
       );
     }
@@ -1084,6 +1121,7 @@ window.__ModuleLoader__.load({
       const Portal = useDocumentPortal();
       const { width, height } = useDocumentViewport();
       const layer = React.useRef(null);
+      const keys = React.useMemo(createSummaryKeys, []);
       React.useLayoutEffect(() => {
         const rect = anchor.current.getBoundingClientRect();
         const node = layer.current;
@@ -1097,19 +1135,22 @@ window.__ModuleLoader__.load({
         const doc = anchor.current.ownerDocument;
         const onScroll = e => { if (e.target.contains?.(anchor.current)) dismiss(); };
         const unsubscribe = subscribeDialog(dismiss);
+        const events = ['compositionstart', 'compositionend', 'keyup'];
+        for (const type of events) doc.addEventListener(type, keys[type], true);
         doc.addEventListener('scroll', onScroll, true);
         doc.defaultView.addEventListener('blur', dismiss);
         return () => {
           unsubscribe();
+          for (const type of events) doc.removeEventListener(type, keys[type], true);
           doc.removeEventListener('scroll', onScroll, true);
           doc.defaultView.removeEventListener('blur', dismiss);
         };
-      }, [anchor, dismiss]);
+      }, [anchor, dismiss, keys]);
 
       const note = { display: 'block', paddingInlineStart: 21, color: C.muted, marginTop: 2 };
       return h(Portal, {
         onKeyDownCapture: e => {
-          if (e.key !== 'Escape') return;
+          if (!keys.dismisses(e)) return;
           e.preventDefault();
           e.stopPropagation();
           dismiss();
@@ -1127,7 +1168,7 @@ window.__ModuleLoader__.load({
               display: 'block', width: '100%', boxSizing: 'border-box', minHeight: 0,
               overflowY: 'auto', overflowWrap: 'anywhere', whiteSpace: 'normal', textAlign: 'start',
               padding: '10px 12px', borderRadius: 10, border: '1px solid ' + C.border2, cursor: 'pointer',
-              background: C.bg1, color: C.text, boxShadow: '0 4px 16px var(--dsw-alias-bg-mask-1)',
+              background: C.bg1, color: C.text, boxShadow: '0 4px 16px ' + C.border2,
               fontFamily: 'inherit', fontSize: 12, lineHeight: '17px', fontVariantNumeric: 'tabular-nums',
             },
           },
@@ -1237,11 +1278,11 @@ window.__ModuleLoader__.load({
       return h('div', { 'data-session-panel-row': '' },
         h('button', {
           type: 'button', 'data-row-part': 'body', 'aria-haspopup': 'dialog',
-          onClick: () => {
-            // The overlay row disappears. Let the dialog restore focus to this session's pill.
-            if (presentation === 'overlay') {
-              restoreFocus(() => document.getElementById(headerId(sessionId))?.focus({ preventScroll: true }));
-            }
+          onClick: e => {
+            // A docked row survives the dialog; an overlay row disappears.
+            const origin = presentation === 'overlay'
+              ? e.currentTarget.ownerDocument.getElementById(headerId(sessionId)) : e.currentTarget;
+            restoreFocus(() => origin?.focus({ preventScroll: true }));
             dismissOverlay();
             setDialogSession(sessionId);
           },

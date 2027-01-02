@@ -13,12 +13,12 @@ assert.ok(dictStart > 0 && dictEnd > dictStart);
 assert.ok(start > 0 && end > start);
 const {
   zh, en, summarize, connectionValues, connectionLabels, summaryMaxHeight, placeSummary,
-  sessionLabels, sameSessionLabels, serverErrorText,
+  sessionLabels, sameSessionLabels, serverErrorText, createSummaryKeys,
   matchingServers, groupSources, selectView, hasFullName, warningCount, projectWarning, readWarning, toolStatusFor,
 } = runInNewContext(
   script.slice(dictStart, dictEnd) + script.slice(start, end) +
   '({ zh, en, summarize, connectionValues, connectionLabels, summaryMaxHeight, placeSummary, ' +
-  'sessionLabels, sameSessionLabels, serverErrorText, ' +
+  'sessionLabels, sameSessionLabels, serverErrorText, createSummaryKeys, ' +
   'matchingServers, groupSources, selectView, hasFullName, warningCount, projectWarning, readWarning, toolStatusFor })',
 );
 
@@ -164,6 +164,26 @@ test('unavailable details distinguish retained summary counts, a previous full r
   }
   assert.match(zh.staleCounts, /项目计数.*上次/);
   assert.match(en.staleCounts, /Project counts.*last successful/);
+});
+
+test('a summary only consumes an unhandled Escape outside input method composition', () => {
+  const keys = createSummaryKeys();
+  const esc = { key: 'Escape' };
+  assert.equal(keys.dismisses(esc), true);
+  assert.equal(keys.dismisses({ key: 'Enter' }), false);
+  assert.equal(keys.dismisses({ ...esc, defaultPrevented: true }), false);
+  assert.equal(keys.dismisses({ ...esc, isComposing: true }), false);
+  assert.equal(keys.dismisses({ ...esc, keyCode: 229 }), false);
+  keys.compositionstart();
+  keys.keyup();
+  assert.equal(keys.dismisses(esc), false);
+  keys.compositionend();
+  assert.equal(keys.dismisses(esc), false);
+  assert.equal(keys.dismisses(esc), true);
+  keys.compositionstart();
+  keys.compositionend();
+  keys.keyup();
+  assert.equal(keys.dismisses(esc), true);
 });
 
 test('hover summary centers flush below or above the trigger and stays inside narrow viewports', () => {
