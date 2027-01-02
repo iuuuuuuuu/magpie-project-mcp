@@ -11,8 +11,12 @@ import { apply } from '../index.js';
 const fixture = fileURLToPath(new URL('./fixtures/counter.mjs', import.meta.url));
 export const config = (dir) => path.join(dir, '.mcp.json');
 export const counter = (dir, mode = 'normal') => ({ command: process.execPath, args: [fixture, mode], cwd: dir });
+export function writeServers(dir, mcpServers) {
+  fs.writeFileSync(config(dir), JSON.stringify({ mcpServers }));
+}
+
 export function writeConfig(dir, entry) {
-  fs.writeFileSync(config(dir), JSON.stringify({ mcpServers: { example: entry } }));
+  writeServers(dir, { example: entry });
 }
 
 export function writeAgents(dir, entry = counter()) {

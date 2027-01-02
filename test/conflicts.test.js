@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { config, httpRouter, mount, project, statusClient, until } from './support.mjs';
+import { httpRouter, mount, project, statusClient, until, writeServers } from './support.mjs';
 
 const publicName = 'mcp__hub__repo__list';
 const rawNames = { hub: 'repo__list', hub__repo: 'list' };
@@ -12,10 +12,9 @@ for (const [owner, waiting] of [['hub', 'hub__repo'], ['hub__repo', 'hub']]) {
     const dir = project(t);
     const first = await httpRouter(t, { names: [rawNames[owner]] });
     const second = await httpRouter(t, { names: [rawNames[waiting]] });
-    const write = mcpServers => fs.writeFileSync(config(dir), JSON.stringify({ mcpServers }));
     const original = { [owner]: { url: first.url } };
     const later = { [waiting]: { url: second.url } };
-    write(original);
+    writeServers(dir, original);
     const app = mount(t, [dir], { defaultToolLoading: 'eager', rescanIntervalMs: 60000 });
     const session = async (query = '') => (await app.status('?sessionId=0' + query)).sessions[0];
     const { ctx, definitions } = app.agents[0];
@@ -26,7 +25,7 @@ for (const [owner, waiting] of [['hub', 'hub__repo'], ['hub__repo', 'hub']]) {
     const attempts = () => register.mock.calls.filter(({ arguments: [tool] }) => tool.name === publicName).length;
 
     // The newcomer goes first in the file, not first in the live registry.
-    write({ ...later, ...original });
+    writeServers(dir, { ...later, ...original });
     const joined = await until(async () => {
       const current = await session();
       return current.summary.connectedServers === 2 && current;
@@ -45,7 +44,7 @@ for (const [owner, waiting] of [['hub', 'hub__repo'], ['hub__repo', 'hub']]) {
     assert.deepEqual(second.calls, []);
 
     // Only the file watcher may trigger the handoff, not another manual refresh.
-    write(later);
+    writeServers(dir, later);
     const recovered = await until(async () => {
       const current = await session();
       const [server] = current.servers;
@@ -84,9 +83,8 @@ test('on-demand: conflicting selections stay session-local and a rejected choice
   const dir = project(t);
   const hub = await httpRouter(t, { names: [rawNames.hub] });
   const repo = await httpRouter(t, { names: [rawNames.hub__repo, 'extra'] });
-  const write = mcpServers => fs.writeFileSync(config(dir), JSON.stringify({ mcpServers }));
   const remaining = { hub__repo: { url: repo.url } };
-  write({ hub: { url: hub.url }, ...remaining });
+  writeServers(dir, { hub: { url: hub.url }, ...remaining });
   const app = mount(t, [dir, dir], { rescanIntervalMs: 60000 });
   const [a, b] = app.agents.map(agent => agent.definitions);
   const load = (tools, server) => tools.get(`mcp__${server}__load_tools`).execute({ tools: [rawNames[server]] }, {});
@@ -105,7 +103,7 @@ test('on-demand: conflicting selections stay session-local and a rejected choice
   assert.deepEqual([await call(a), await call(b)], ['repo__list', 'list']);
   assert.deepEqual([hub.calls, repo.calls], [['repo__list'], ['list']]);
 
-  write(remaining);
+  writeServers(dir, remaining);
   const [first, second] = await until(async () => {
     const { sessions } = await app.status();
     return sessions.every(s => s.servers.length === 1 && s.servers[0].serverName === 'hub__repo') && sessions;
@@ -132,8 +130,7 @@ for (const [owner, waiting] of [['hub', 'hub__repo'], ['hub__repo', 'hub']]) {
     const hub = await httpRouter(t, { names: ['repo__load_tools'] });
     const repo = await httpRouter(t, { names: ['list'] });
     const entries = { hub: { url: hub.url }, hub__repo: { url: repo.url } };
-    const write = mcpServers => fs.writeFileSync(config(dir), JSON.stringify({ mcpServers }));
-    write({ [owner]: entries[owner] });
+    writeServers(dir, { [owner]: entries[owner] });
     const app = mount(t, [dir], { eagerServers: ['hub'], rescanIntervalMs: 60000 });
     const tools = app.agents[0].definitions;
     const connected = count => until(async () => {
@@ -147,14 +144,14 @@ for (const [owner, waiting] of [['hub', 'hub__repo'], ['hub__repo', 'hub']]) {
     }
     await connected(1);
     const incumbent = tools.get(loader);
-    write(entries);
+    writeServers(dir, entries);
     const both = await connected(2);
     assert.equal(tools.get(loader), incumbent);
     assert.equal(both.summary.totalTools, 2);
     assert.equal(both.summary.loadedTools, owner === 'hub' ? 1 : 0);
     await invoke(owner);
 
-    write({ [waiting]: entries[waiting] });
+    writeServers(dir, { [waiting]: entries[waiting] });
     const remaining = await connected(1);
     assert.notEqual(tools.get(loader), incumbent);
     assert.equal(remaining.summary.loadedTools, waiting === 'hub' ? 1 : 0);
@@ -177,7 +174,7 @@ test('public name release: a schema change keeps priority, withdrawal hands off 
   const repo = await httpRouter(t, { names });
   // Only the nested session can see the waiting pool. Refreshing the parent cannot re-list it.
   fs.mkdirSync(path.join(nested, '.agents'), { recursive: true });
-  fs.writeFileSync(config(dir), JSON.stringify({ mcpServers: { hub: { url: hub.url } } }));
+  writeServers(dir, { hub: { url: hub.url } });
   fs.writeFileSync(path.join(nested, '.agents', 'mcp_config.json'), JSON.stringify({ mcpServers: { hub__repo: { url: repo.url } } }));
   const app = mount(t, [dir, nested], { defaultToolLoading: 'eager', rescanIntervalMs: 60000 });
   const tools = app.agents[1].definitions;
@@ -220,10 +217,9 @@ test('recovery from a registry failure cannot leave a loaded tool marked as conf
   const dir = project(t);
   const hub = await httpRouter(t, { names: [rawNames.hub] });
   const repo = await httpRouter(t, { names: [rawNames.hub__repo, 'extra'] });
-  const write = mcpServers => fs.writeFileSync(config(dir), JSON.stringify({ mcpServers }));
   const original = { hub: { url: hub.url } };
   const waiting = { hub__repo: { url: repo.url } };
-  write(original);
+  writeServers(dir, original);
   const app = mount(t, [dir], { defaultToolLoading: 'eager', watchDebounceMs: 60000, rescanIntervalMs: 60000 });
   await app.wait('connected');
   const registry = app.agents[0].ctx.get('tools');
@@ -233,11 +229,11 @@ test('recovery from a registry failure cannot leave a loaded tool marked as conf
     if (definition.name === 'mcp__hub__repo__extra' && ++extraAttempts === 1) throw new Error('registry busy');
     return register(definition);
   });
-  write({ ...original, ...waiting });
+  writeServers(dir, { ...original, ...waiting });
   await app.status('?retryFailed=1');
   await until(async () => (await app.status()).sessions[0].summary.nameConflicts === 1, 'name blocked');
   assert.equal(extraAttempts, 1);
-  write(waiting);
+  writeServers(dir, waiting);
   const [session] = (await app.status('?retryFailed=1')).sessions;
   assert.equal(extraAttempts, 2);
   assert.equal(session.summary.loadedTools, 2);

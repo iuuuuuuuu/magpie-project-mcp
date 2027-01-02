@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { config, counter, httpRouter, mount, project, until, writeAgents, writeCodex, writeConfig } from './support.mjs';
+import { config, counter, httpRouter, mount, project, until, writeAgents, writeCodex, writeConfig, writeServers } from './support.mjs';
 
 const manual = { watchDebounceMs: 60000, rescanIntervalMs: 60000 };
 const names = session => session.servers.map(s => s.rawKey);
 
-function writeServer(dir, name) {
-  fs.writeFileSync(config(dir), JSON.stringify({ mcpServers: { [name]: counter(dir) } }));
+function writeCounter(dir, name) {
+  writeServers(dir, { [name]: counter(dir) });
 }
 
 function holdWatchEvents(t, ...dirs) {
@@ -118,7 +118,7 @@ test('initial status completes before a queued refresh, with one read per batch'
   try {
     await io.wait(0);
     // The first read already captured its bytes. Both refreshes need the next version.
-    writeServer(dir, 'updated');
+    writeCounter(dir, 'updated');
     for (const id of [0, 1]) refreshes.push(app.status(`?sessionId=${id}&retryFailed=1`));
     io.resume(0);
     await io.wait(1);
@@ -140,8 +140,8 @@ test('initial status completes before a queued refresh, with one read per batch'
 
 test('all and selected status requests follow a workspace switch during their scan', { timeout: 15000 }, async (t) => {
   const a = project(t), b = project(t);
-  writeServer(a, 'previous');
-  writeServer(b, 'updated');
+  writeCounter(a, 'previous');
+  writeCounter(b, 'updated');
   const io = holdConfigReads(t, a, b);
   let cwd = a;
   const app = mount(t, [a], manual, { workingDirectory: { get: () => cwd } });
@@ -175,7 +175,7 @@ test('all and selected status requests follow a workspace switch during their sc
 
 test('a session status waits for the new workspace when the scanner notices a move without an event', async t => {
   const a = project(t), b = project(t);
-  writeServer(b, 'updated');
+  writeCounter(b, 'updated');
   const io = holdConfigReads(t, b);
   let cwd = a;
   const app = mount(t, [a], manual, { workingDirectory: { get: () => cwd } });
@@ -236,7 +236,7 @@ test('returning to the same path never mounts results from a previous workspace 
 test('an inaccessible source keeps its live tools without freezing other sources or cold previews', async (t) => {
   const dir = project(t);
   const source = writeAgents(dir);
-  writeServer(dir, 'old');
+  writeCounter(dir, 'old');
   const app = mount(t, [dir], { ...manual, defaultToolLoading: 'eager' });
   const tools = app.agents[0].definitions;
   const refresh = async () => (await app.status('?sessionId=0&retryFailed=1')).sessions[0];
@@ -250,7 +250,7 @@ test('an inaccessible source keeps its live tools without freezing other sources
     return stat(file, ...args);
   });
   writeAgents(dir, { disabled: true });
-  writeServer(dir, 'updated');
+  writeCounter(dir, 'updated');
   const partial = await refresh();
   assert.equal(partial.configError, true);
   assert.deepEqual(names(partial), ['example', 'updated']);
@@ -289,7 +289,7 @@ test('an inaccessible source keeps its live tools without freezing other sources
 for (const rel of ['.codex/config.toml', '.mcp.json']) {
   test(`initial watcher gap: pick up ${rel} changes without a notification`, async (t) => {
     const dir = project(t), source = path.join(dir, rel);
-    if (rel === '.mcp.json') fs.writeFileSync(source, '{"mcpServers":{}}');
+    if (rel === '.mcp.json') writeServers(dir, {});
     const watched = holdWatchEvents(t, dir, path.dirname(source));
     const app = mount(t, [dir, dir], { files: [rel], rescanIntervalMs: 60000, defaultToolLoading: 'eager' });
     const initial = await app.status();

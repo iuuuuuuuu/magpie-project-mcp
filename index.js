@@ -125,7 +125,7 @@ function getSdk() {
 export function apply(ctx, rawConfig = {}) {
   const options = resolveOptions(rawConfig);
   const states = new Map();
-  /** Shared connection pools keyed by config file path + serverName + config signature. */
+  /** Same source, configured name and resolved settings (including the public name). */
   const pools = new Map();
   const watchers = new Map(); // directory -> one watcher with all interested sessions
   const watchNames = new Set(options.files.flatMap((file) => file.toLowerCase().split(/[\\/]/)));
@@ -187,10 +187,6 @@ export function apply(ctx, rawConfig = {}) {
   // ---------------------------------------------------------------------------
   // Pool connection lifecycle
   // ---------------------------------------------------------------------------
-
-  function makePoolKey(sourceFile, serverName, signature) {
-    return `${path.resolve(sourceFile || '')}::${serverName}::${signature}`;
-  }
 
   function createPool(key, serverName, resolved, meta) {
     return {
@@ -662,12 +658,12 @@ export function apply(ctx, rawConfig = {}) {
 
   // DSH loaders and business tools share a name table within one agent. Do not
   // probe the host registry (which also contains inherited definitions).
-  function nameAvailable(state, entry, item) {
+  function recordNameConflict(state, entry, item) {
     const name = item?.name ?? entry.loaderName;
-    if (!state.nameOwners.has(name)) return true;
+    if (!state.nameOwners.has(name)) return false;
     if (!state.conflicts.has(entry)) state.conflicts.set(entry, new Map());
     state.conflicts.get(entry).set(name, item?.rawName ?? 'load_tools');
-    return false;
+    return true;
   }
 
   function registerTool(state, entry, toolsSvc, item) {
@@ -708,7 +704,7 @@ export function apply(ctx, rawConfig = {}) {
     if (!toolsSvc) return;
     entry.needsSync = false;
     function restore(item) {
-      if (!nameAvailable(state, entry, item)) return;
+      if (recordNameConflict(state, entry, item)) return;
       try {
         registerTool(state, entry, toolsSvc, item);
       } catch (err) {
@@ -778,7 +774,7 @@ export function apply(ctx, rawConfig = {}) {
       else pending.push(item);
     }
     // Reject a known conflict before partially applying a multi-tool request.
-    const blocked = pending.filter(item => !nameAvailable(state, entry, item));
+    const blocked = pending.filter(item => recordNameConflict(state, entry, item));
     if (blocked.length) {
       throw new Error(`MCP tool name conflict: ${blocked.map(item => item.name).join(', ')} already in use by another project server.`);
     }
@@ -1145,7 +1141,9 @@ export function apply(ctx, rawConfig = {}) {
             throw new Error('Invalid HTTP URL');
           }
           if (magpieHub) meta.magpieHub = true;
-          const key = makePoolKey(meta.sourceFile, serverName, stableStringify(candidate));
+          // Different configured names can normalize to the same public name.
+          // Neither subscriptions nor preview lookups can use the latter alone.
+          const key = stableStringify([item.path, rawKey, candidate]);
           desired.set(serverName, { resolved: candidate, key, meta });
         } catch {
           // Invalid field values and URL parser errors can contain credentials.

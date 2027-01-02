@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { config, counter, httpRouter, mount, project, until, writeAgents, writeCodex, writeConfig } from './support.mjs';
+import { config, counter, httpRouter, mount, project, until, writeAgents, writeCodex, writeConfig, writeServers } from './support.mjs';
 
 const manualOnly = { watchDebounceMs: 60000, rescanIntervalMs: 60000 };
 const refresh = '?sessionId=0&retryFailed=1';
@@ -214,9 +214,8 @@ test('retained parent revocations apply before a broken child allows any new ser
   const routers = await Promise.all([httpRouter(t), httpRouter(t), httpRouter(t)]);
   const [original, next, lower] = routers;
   const starts = () => routers.map(r => r.starts);
-  const parent = mcpServers => fs.writeFileSync(config(dir), JSON.stringify({ mcpServers }));
   const old = { url: original.url };
-  parent({ example: old, removed: old, changed: old, stable: old });
+  writeServers(dir, { example: old, removed: old, changed: old, stable: old });
   writeAgents(dir, { url: lower.url });
   const app = mount(t, [child], { ...manualOnly, defaultToolLoading: 'eager' });
   const tools = app.agents[0].definitions;
@@ -231,7 +230,7 @@ test('retained parent revocations apply before a broken child allows any new ser
   assert.equal(retained.summary.connectedServers, 4);
   const revoked = ['example', 'removed', 'changed'].map(tool);
 
-  parent({ example: { disabled: true }, changed: { url: next.url }, added: { url: next.url }, stable: old });
+  writeServers(dir, { example: { disabled: true }, changed: { url: next.url }, added: { url: next.url }, stable: old });
   const restricted = await app.status(refresh);
   assert.equal(restricted.sessions[0].configError, true);
   const attempts = await Promise.allSettled(revoked.map(def => def.execute({}, {})));
@@ -258,3 +257,55 @@ test('retained parent revocations apply before a broken child allows any new ser
   assert.deepEqual(routers.map(r => r.calls), [['increment'], ['increment', 'increment'], []]);
   assert.deepEqual(starts(), [4, 2, 0]);
 });
+
+for (const disable of [false, true]) {
+  test(`raw-key change: ${disable ? 'disabling a colliding alias' : 'renaming a server'} cannot transfer a loaded tool`, async t => {
+    const dir = project(t), router = await httpRouter(t);
+    const entry = { url: router.url };
+    writeServers(dir, disable ? { 'team.one': entry, 'team-one': entry } : { 'team.one': entry });
+    const app = mount(t, [dir], manualOnly);
+    const tools = app.agents[0].definitions;
+    const name = 'mcp__team-one__increment';
+    const loader = 'mcp__team-one__load_tools';
+    const load = () => tools.get(loader).execute({ tools: ['increment'] }, {});
+    await until(async () => (await app.status()).connections.connected === (disable ? 2 : 1), 'original services');
+    await load();
+    const old = tools.get(name);
+    const oldLoader = tools.get(loader);
+    const [initial] = (await app.status()).sessions;
+    assert.deepEqual(initial.servers.filter(s => s.loadedToolCount).map(s => s.rawKey), ['team.one']);
+
+    writeServers(dir, disable ? { 'team.one': { disabled: true }, 'team-one': entry } : { 'team-one': entry });
+    const pending = (await app.status('?sessionId=cold')).sessions[0].servers;
+    const [changed] = (await app.status(refresh)).sessions;
+    const inherited = tools.has(name);
+    await app.wait('connected');
+    await app.join('late', dir);
+    const [live, late] = (await app.status()).sessions;
+    const [cold] = (await app.status('?sessionId=cold')).sessions;
+    assert.equal(cold.preview, true);
+    const [attempt] = await Promise.allSettled([old.execute({}, {})]);
+    await load();
+    const current = tools.get(name);
+    assert.equal((await current.execute({}, {})).content[0].text, 'increment');
+    assert.deepEqual((await app.status()).sessions.map(s => s.summary.loadedTools), [1, 0]);
+
+    const views = [live, late, cold];
+    assert.deepEqual({
+      refreshed: changed.servers.map(s => s.rawKey), inherited,
+      keys: views.map(s => s.servers[0].rawKey), loaded: views.map(s => s.summary.loadedTools),
+      flags: views.map(s => s.servers[0].tools[0].loaded),
+      oldCall: attempt.status, calls: router.calls,
+    }, {
+      refreshed: ['team-one'], inherited: false,
+      keys: ['team-one', 'team-one', 'team-one'], loaded: [0, 0, 0], flags: [false, false, false],
+      oldCall: 'rejected', calls: ['increment'],
+    });
+    assert.deepEqual(pending.map(s => [s.rawKey, s.status, s.sharedSubscribers]), [['team-one', 'inactive', 0]]);
+    await assert.rejects(oldLoader.execute({ tools: ['increment'] }, {}), /no longer configured/);
+    assert.match(attempt.reason.message, /request not sent/);
+    assert.notEqual(current, old);
+    await assert.rejects(old.execute({}, {}), /request not sent/);
+    assert.deepEqual(router.calls, ['increment']);
+  });
+}
