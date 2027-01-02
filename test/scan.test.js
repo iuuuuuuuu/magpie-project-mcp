@@ -286,15 +286,18 @@ test('an inaccessible source keeps its live tools without freezing other sources
   assert.equal(fs.statSync(path.join(dir, 'starts')).size, 3);
 });
 
-for (const rel of ['.codex/config.toml', '.mcp.json']) {
+for (const rel of ['.codex/config.toml', '.mcp.json', '.prefs/tools/.mcp.json']) {
   test(`initial watcher gap: pick up ${rel} changes without a notification`, async (t) => {
     const dir = project(t), source = path.join(dir, rel);
     if (rel === '.mcp.json') writeServers(dir, {});
     const watched = holdWatchEvents(t, dir, path.dirname(source));
     const app = mount(t, [dir, dir], { files: [rel], rescanIntervalMs: 60000, defaultToolLoading: 'eager' });
     const initial = await app.status();
-    if (rel === '.mcp.json') writeConfig(dir, counter(dir));
-    else writeCodex(dir);
+    if (rel === '.codex/config.toml') writeCodex(dir);
+    else {
+      fs.mkdirSync(path.dirname(source), { recursive: true });
+      writeConfig(path.dirname(source), counter(dir));
+    }
     assert.deepEqual(initial.sessions.map(names), [[], []]);
     assert.deepEqual(watched.map(w => w.root), [dir]);
 
@@ -306,6 +309,105 @@ for (const rel of ['.codex/config.toml', '.mcp.json']) {
     assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
   });
 }
+
+test('nested files share intermediate watches and follow native creation and replacement', async t => {
+  const dir = project(t), child = path.join(dir, 'sub');
+  const parent = path.join(dir, '.prefs'), leaf = path.join(parent, 'tools');
+  fs.mkdirSync(child);
+  fs.mkdirSync(parent);
+  const stat = t.mock.method(fs.promises, 'stat');
+  const watch = t.mock.method(fs, 'watch');
+  const calls = (method, target) => method.mock.calls.filter(c => c.arguments[0] === target);
+  const app = mount(t, [dir, child], {
+    files: ['.prefs/tools/.mcp.json'], rescanIntervalMs: 60000, defaultToolLoading: 'eager',
+  });
+  assert.deepEqual((await app.status()).sessions.map(names), [[], []]);
+  assert.equal(calls(watch, parent).length, 1);
+  assert.equal(calls(stat, parent).length, 1);
+  assert.equal(calls(stat, leaf).length, 1);
+  // Create only after the one-off verification has already seen the missing directory.
+  const verified = await until(() => calls(stat, leaf)[1], 'initial directory check');
+  await assert.rejects(verified.result, { code: 'ENOENT' });
+  fs.mkdirSync(leaf);
+  writeServers(leaf, { original: counter(dir) });
+  const both = name => app.agents.every(a => a.definitions.has(`mcp__${name}__increment`));
+  await until(() => both('original'), 'nested configuration created under an existing directory');
+  assert.equal((await app.server()).sharedSubscribers, 2);
+  assert.equal(calls(watch, leaf).length, 1);
+  const old = app.agents[0].definitions.get('mcp__original__increment');
+
+  const backup = path.join(dir, 'previous');
+  assert.equal(fs.realpathSync(leaf), path.join(fs.realpathSync(dir), '.prefs', 'tools'));
+  assert.equal(fs.existsSync(backup), false);
+  fs.renameSync(leaf, backup);
+  fs.mkdirSync(leaf);
+  writeServers(leaf, { replacement: counter(dir) });
+  await until(() => both('replacement'), 'new nested directory and configuration');
+  assert.equal(calls(watch, parent).length, 1);
+  assert.equal(calls(watch, leaf).length, 2);
+  await assert.rejects(old.execute({}, {}), /request not sent/);
+  const current = app.agents[1].definitions.get('mcp__replacement__increment');
+  assert.equal((await current.execute({}, {})).content[0].text, '1');
+  const { sessions, pools } = await app.status();
+  assert.deepEqual(sessions.map(names), [['replacement'], ['replacement']]);
+  assert.equal(pools, 1);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 2);
+});
+
+test('a retained nested source is withdrawn when its intermediate directory moves away', async t => {
+  const dir = project(t), child = path.join(dir, 'sub');
+  const rel = '.prefs/tools/env/.mcp.json';
+  const leaf = path.dirname(path.join(dir, rel)), nearer = path.join(child, rel);
+  fs.mkdirSync(leaf, { recursive: true });
+  fs.mkdirSync(path.dirname(nearer), { recursive: true });
+  writeConfig(leaf, counter(dir));
+  const app = mount(t, [child], { files: [rel], rescanIntervalMs: 60000, defaultToolLoading: 'eager' });
+  assert.equal((await app.wait('connected')).sourceFile, config(leaf));
+  const tools = app.agents[0].definitions, old = tools.get('mcp__example__increment');
+  assert.ok(old);
+  fs.writeFileSync(nearer, '{');
+  await until(async () => (await app.status()).sessions[0].configError, 'incomplete nearer file');
+  assert.equal(tools.get('mcp__example__increment'), old);
+
+  // Moving an ancestor need not notify the original leaf or the project root.
+  const moved = path.dirname(leaf), backup = path.join(dir, 'previous');
+  assert.equal(fs.realpathSync(moved), path.join(fs.realpathSync(dir), '.prefs', 'tools'));
+  assert.equal(fs.existsSync(backup), false);
+  fs.renameSync(moved, backup);
+  await until(() => tools.size === 0, 'retained tool withdrawal after ancestor move');
+  await assert.rejects(old.execute({}, {}), /request not sent/);
+  const { sessions, pools } = await app.status();
+  assert.equal(sessions[0].configError, true);
+  assert.deepEqual(sessions[0].servers, []);
+  assert.equal(pools, 0);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+  assert.equal(fs.existsSync(path.join(dir, 'count')), false);
+});
+
+test('nested files isolate inaccessible ancestors without expanding absolute or outside paths', async t => {
+  const root = project(t), dir = path.join(root, 'project');
+  const fixed = path.join(dir, 'fixed', 'servers'), sibling = path.join(root, 'other', 'servers');
+  for (const [target, name] of [[fixed, 'absolute'], [sibling, 'relative']]) {
+    fs.mkdirSync(target, { recursive: true });
+    writeServers(target, { [name]: { url: 'http://[invalid' } });
+  }
+  const { stat } = fs.promises;
+  const checked = t.mock.method(fs.promises, 'stat', async (file, ...args) => {
+    if (file === path.join(dir, '.prefs')) throw Object.assign(new Error(), { code: 'EACCES' });
+    return stat(file, ...args);
+  });
+  const watch = t.mock.method(fs, 'watch');
+  const app = mount(t, [dir], {
+    ...manual, searchParents: false,
+    files: ['.prefs/tools/.mcp.json', config(fixed), path.relative(dir, config(sibling))],
+  });
+  const [session] = (await app.status()).sessions;
+  assert.equal(session.configError, true);
+  assert.deepEqual(names(session), ['absolute', 'relative']);
+  const excluded = [root, path.dirname(fixed), path.dirname(sibling)];
+  assert.equal(checked.mock.calls.some(c => excluded.includes(c.arguments[0])), false);
+  assert.deepEqual(watch.mock.calls.map(c => c.arguments[0]).sort(), [dir, fixed, sibling].sort());
+});
 
 test('a late join cannot hide a missed change from the first watcher subscriber', async t => {
   const dir = project(t);

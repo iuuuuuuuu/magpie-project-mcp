@@ -172,8 +172,8 @@ function toStringRecord(obj) {
   return out;
 }
 
-function isDisabled(entry) {
-  return entry.disabled === true || entry.enabled === false;
+export function isDisabled(entry) {
+  return entry?.disabled === true || entry?.enabled === false;
 }
 
 /**
@@ -258,6 +258,20 @@ export function directoryIdentity(info) {
   return info?.isDirectory() ? `${info.dev}:${info.ino}` : null;
 }
 
+// Non-recursive watches need each parent between the search root and the
+// configuration directory. Do not expand absolute paths or leave the root.
+export function projectIntermediates(root, rel) {
+  const parts = path.dirname(path.normalize(rel)).split(path.sep);
+  if (parts.length < 2 || parts[0] === '..' || path.parse(rel).root) return [];
+  const dirs = [];
+  let dir = path.resolve(root);
+  for (const part of parts.slice(0, -1)) {
+    dir = path.join(dir, part);
+    dirs.push(dir);
+  }
+  return dirs;
+}
+
 // Watch each possible parent, including the parent of a not-yet-created hidden directory.
 export async function findConfigFiles(startDir, fileNames, searchParents = true, onDirectory, samples) {
   const dirs = new Map();
@@ -300,15 +314,21 @@ export async function findConfigFiles(startDir, fileNames, searchParents = true,
   // Losing that boundary ends inheritance even if the config itself is unchanged.
   if (onDirectory && roots.length > 1) await directory(roots.at(-1));
   const files = await Promise.all(fileNames.map(async (rel) => {
-    const normalized = path.normalize(rel).split(path.sep).join('/');
+    const parts = path.normalize(rel).split(path.sep);
+    const normalized = parts.join('/');
     const nested = normalized === '.agents/mcp_config.json' || normalized === '.codex/config.toml';
-    for (const root of roots) {
+    search: for (const root of roots) {
       if (nested && root === os.homedir()) continue; // User-wide settings are not project settings.
       const file = path.resolve(root, rel);
       const dir = path.dirname(file);
       const source = { rel, path: file, dir: nested ? root : dir };
       try {
         if (!await directory(root)) continue;
+        if (onDirectory && parts.length > 2) {
+          for (const parent of projectIntermediates(root, rel)) {
+            if (!await directory(parent)) continue search;
+          }
+        }
         if (dir !== root && !await directory(dir)) continue;
         if ((await check(file, true))?.isFile()) return source;
       } catch (err) {

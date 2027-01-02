@@ -9,9 +9,11 @@ import {
   stableStringify,
   normalizeServerName,
   findConfigFiles,
+  projectIntermediates,
   directoryIdentity,
   statIfPresent,
   parseConfigText,
+  isDisabled,
   isMagpieHub,
   buildServerInput,
   redactSecretText,
@@ -1030,6 +1032,12 @@ export function apply(ctx, rawConfig = {}) {
       if (!current.has(item.rawKey)) continue;
       retained.push(isDeepStrictEqual(current.get(item.rawKey), item.entry)
         ? item : { rawKey: item.rawKey, entry: { disabled: true } });
+      current.delete(item.rawKey);
+    }
+    // A new disable can revoke a lower-priority service even if the parent
+    // never offered it. Never start new commands from a shadowed parent.
+    for (const [rawKey, entry] of current) {
+      if (isDisabled(entry)) retained.push({ rawKey, entry });
     }
     return { ...prior, entries: retained };
   }
@@ -1049,7 +1057,9 @@ export function apply(ctx, rawConfig = {}) {
         const file = await checkPath(prior.path, checks);
         if (file === null || (file && !file.isFile())) continue;
         if (file) prior = confirmedParent(prior, await sharedRead(prior.path, reads));
-        for (const dir of [...result.roots.slice(0, parent + 1), path.dirname(prior.path)]) {
+        const parents = result.roots.slice(0, parent + 1);
+        parents.push(...projectIntermediates(result.roots[parent], rel), path.dirname(prior.path));
+        for (const dir of parents) {
           if (dirs.has(dir)) continue;
           const info = await checkPath(dir, checks);
           const identity = info === undefined ? watchers.get(dir)?.identity : directoryIdentity(info);
@@ -1131,7 +1141,7 @@ export function apply(ctx, rawConfig = {}) {
       for (const { rawKey, entry } of item.entries || []) {
         if (seen.has(rawKey)) continue;
         seen.add(rawKey); // A disabled higher-priority entry also masks lower copies.
-        if (entry?.disabled === true || entry?.enabled === false) continue;
+        if (isDisabled(entry)) continue;
         const serverName = normalizeServerName(rawKey, takenRawByName);
         const meta = { rawKey, sourceFile: item.path, target: summarizeTarget(entry) };
         try {

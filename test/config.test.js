@@ -191,6 +191,15 @@ for (const shadowed of [false, true]) {
     const dir = project(t);
     const parent = path.join(dir, 'pkg'), child = path.join(parent, 'sub');
     fs.mkdirSync(child, { recursive: true });
+    // Isolate the no-repository case even when TMPDIR lives in a checkout.
+    // All stats and native watcher events inside the project remain real.
+    const { stat } = fs.promises;
+    t.mock.method(fs.promises, 'stat', async (file, ...args) => {
+      if (path.basename(file) === '.git' && !file.startsWith(dir + path.sep)) {
+        throw Object.assign(new Error('No outer repository'), { code: 'ENOENT' });
+      }
+      return stat(file, ...args);
+    });
     writeConfig(parent, counter(parent));
     const app = mount(t, [child], { files: ['.mcp.json'], rescanIntervalMs: 60000, defaultToolLoading: 'eager' });
     assert.equal((await app.wait('connected')).sourceFile, config(parent));
@@ -312,3 +321,53 @@ for (const disable of [false, true]) {
     assert.deepEqual(router.calls, ['increment']);
   });
 }
+
+test('new disables in a retained parent mask loaded lower tools, not other services', async t => {
+  const dir = project(t), child = path.join(dir, 'sub');
+  fs.mkdirSync(child);
+  const [stable, lower, added] = await Promise.all([httpRouter(t), httpRouter(t), httpRouter(t)]);
+  const parent = { stable: { url: stable.url } };
+  writeServers(dir, parent);
+  const agents = writeAgents(dir, { url: lower.url });
+  const app = mount(t, [child], manualOnly);
+  const tools = app.agents[0].definitions;
+  const loader = 'mcp__example__load_tools', name = 'mcp__example__increment';
+  const load = () => tools.get(loader).execute({ tools: ['increment'] }, {});
+  await until(async () => (await app.status()).connections.connected === 2, 'both sources connected');
+  await load();
+  const old = tools.get(name), oldLoader = tools.get(loader);
+  const keep = tools.get('mcp__stable__load_tools');
+
+  fs.writeFileSync(config(child), '{');
+  const [retained] = (await app.status(refresh)).sessions;
+  assert.equal(retained.configError, true);
+  assert.deepEqual(retained.servers.map(s => [s.rawKey, s.sourceFile]), [['example', agents], ['stable', config(dir)]]);
+  assert.equal(tools.get(name), old);
+
+  writeServers(dir, { ...parent, example: { enabled: false }, added: { url: added.url } });
+  const [restricted] = (await app.status(refresh)).sessions;
+  assert.equal(restricted.configError, true);
+  await assert.rejects(old.execute({}, {}), /request not sent/);
+  await assert.rejects(oldLoader.execute({ tools: ['increment'] }, {}), /no longer configured/);
+  assert.deepEqual(lower.calls, []);
+  assert.deepEqual(restricted.servers.map(s => s.rawKey), ['stable']);
+  assert.equal(restricted.summary.loadedTools, 0);
+  assert.deepEqual([...tools.keys()], ['mcp__stable__load_tools']);
+  assert.equal(tools.get('mcp__stable__load_tools'), keep);
+  await keep.execute({ tools: ['increment'] }, {});
+  await tools.get('mcp__stable__increment').execute({}, {});
+  assert.deepEqual(stable.calls, ['increment']);
+  assert.deepEqual([stable.starts, lower.starts, added.starts], [1, 1, 0]);
+
+  writeServers(child, {});
+  const [restored] = (await app.status(refresh)).sessions;
+  assert.equal(restored.configError, undefined);
+  assert.deepEqual(restored.sourceFiles, [agents]);
+  assert.equal(tools.has(name), false);
+  await load();
+  assert.notEqual(tools.get(name), old);
+  await assert.rejects(old.execute({}, {}), /request not sent/);
+  assert.equal((await tools.get(name).execute({}, {})).content[0].text, 'increment');
+  assert.deepEqual(lower.calls, ['increment']);
+  assert.equal(added.starts, 0);
+});
