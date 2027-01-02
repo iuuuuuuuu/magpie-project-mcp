@@ -275,3 +275,44 @@ test('a manual preview cannot re-list an active pool joined before the preview r
   assert.equal(router.starts, 1);
   assert.deepEqual(router.calls, []);
 });
+
+for (const rejoin of [false, true]) {
+  test(`scoped refresh follows a session ${rejoin ? 'recreated' : 'closed'} during a catalog read`, async t => {
+    const old = project(t), current = await source(t, 'current', 1);
+    const started = Promise.withResolvers(), resume = Promise.withResolvers();
+    const router = await httpRouter(t, { async list(n) {
+      if (n === 2) {
+        started.resolve(true);
+        await resume.promise;
+      }
+      return { result: { tools: [{ name: 'old', inputSchema: { type: 'object' } }] } };
+    } });
+    t.after(() => resume.resolve());
+    writeConfig(old, { url: router.url });
+    // The other subscriber keeps the pending list alive after session 0 exits.
+    const app = mount(t, [old, old, current.dir], {}, {
+      sessionPersistence: { stat: async () => ({ header: { cwd: current.dir } }) },
+    });
+    await Promise.all([app.wait('connected'), app.wait('connected', 2)]);
+    const pending = app.status('?sessionId=0&retryFailed=1');
+    try {
+      assert.equal(await Promise.race([started.promise, pending]), true);
+      app.dispose(0);
+      if (rejoin) await app.join('0', current.dir);
+    } finally {
+      resume.resolve();
+    }
+    const reply = await pending;
+    assert.equal(reply.ok, true);
+    assert.equal(reply.sessions.length, 1);
+    const [session] = reply.sessions;
+    assert.equal(session.sessionId, '0');
+    assert.equal(session.cwd, current.dir);
+    assert.equal(session.preview, rejoin ? undefined : true);
+    assert.equal(reply.connections.connected, rejoin ? 1 : 0);
+    assert.equal(session.servers[0].sharedSubscribers, rejoin ? 2 : 1);
+    assert.deepEqual(session.servers[0].tools, current.rows);
+    assert.deepEqual([router.starts, router.lists, router.calls], [1, 2, []]);
+    assert.deepEqual([current.router.starts, current.router.lists, current.router.calls], [1, 1, []]);
+  });
+}

@@ -210,10 +210,12 @@ window.__ModuleLoader__.load({
       return 'status.connecting';
     }
 
-    async function fetchStatus(sessionId, signal, retryFailed, summaryOnly) {
+    async function fetchStatus(sessionId, signal, retryFailed, summaryOnly, previewOnly) {
       let url = sessionId ? API + '?sessionId=' + encodeURIComponent(sessionId) : API;
       if (!sessionId && !summaryOnly) url += '?compact=1';
-      if (retryFailed) url += (url.includes('?') ? '&' : '?') + 'retryFailed=1';
+      // Never send a live retry for a preview, even to hosts unaware of this option.
+      if (retryFailed && sessionId && previewOnly) url += '&refreshPreview=1';
+      else if (retryFailed) url += (url.includes('?') ? '&' : '?') + 'retryFailed=1';
       if (summaryOnly) url += (url.includes('?') ? '&' : '?') + 'summary=1';
       const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin', signal });
       const data = response.ok ? await response.json() : null;
@@ -337,7 +339,8 @@ window.__ModuleLoader__.load({
           let data;
           let error = null;
           try {
-            const json = await request(key, signal, retry, summaryOnly);
+            const previewOnly = retry && !!key && state.data?.sessions[0]?.preview === true;
+            const json = await request(key, signal, retry, summaryOnly, previewOnly);
             if (json?.ok === true && Array.isArray(json.sessions)) data = json;
             else if (json?.ok === false && json.code === 'configError') error = 'configError';
             else error = 'loadUnavailable';
@@ -379,6 +382,12 @@ window.__ModuleLoader__.load({
             refreshing = true;
             for (const [publish, ms] of listeners) {
               if (!isHeader(ms)) publish(snapshot(ms));
+            }
+            // A slow automatic preview must not postpone the click until the
+            // session is live. Its load() will start the one pending refresh.
+            if (key && controller) {
+              controller.abort();
+              return;
             }
             return load(true);
           },

@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { runInNewContext } from 'node:vm';
 import { setImmediate } from 'node:timers/promises';
+import { httpRouter, mount, project, writeConfig } from './support.mjs';
 
 // The client is a single classic script, not an ES module. Exercise its actual
 // scheduler with a virtual clock, without loading or emulating the host UI.
@@ -547,4 +549,118 @@ test('a refresh queued behind a summary stays busy until details arrive', async 
   assert.equal(state.refreshing, false);
   assert.equal(state.data, success);
   panel(); header();
+});
+
+function panelPoller(app, fetch) {
+  const fetchStart = script.indexOf('async function fetchStatus(');
+  assert.ok(fetchStart > 0 && fetchStart < start);
+  return runInNewContext(script.slice(fetchStart, end) + '\ncreateStatusPoller(fetchStatus, page)', {
+    API: app.route.path, page: new EventTarget(), setTimeout, clearTimeout, Date, AbortController, SyntaxError, fetch,
+  });
+}
+
+test('a manual preview reaches the host before activation despite a pending automatic poll', { timeout: 12000 }, async t => {
+  const dir = project(t);
+  const router = await httpRouter(t, { list: n => ({
+    result: { tools: n === 1 ? [{ name: 'echo', inputSchema: { type: 'object' } }] : [] },
+  }) });
+  writeConfig(dir, { url: router.url });
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const app = mount(t, [dir], {}, {
+    sessionQuery: { async observeSession(id, { signal }) {
+      started.resolve(signal);
+      // A late lease must not hold up the manual GET or turn it into a live refresh.
+      await release.promise;
+      return { data: { workingDirectory: dir }, [Symbol.dispose]() {} };
+    } },
+    sessionProjections: { getProjections: values => ({ values }) },
+  });
+  await app.wait('connected');
+  const peer = app.agents[0].definitions;
+  await peer.get('mcp__example__load_tools').execute({ tools: ['echo'] }, {});
+  const selected = peer.get('mcp__example__echo');
+  assert.ok(selected);
+
+  const manual = Promise.withResolvers(), done = Promise.withResolvers();
+  const requests = [], handlers = [];
+  const server = createServer((req, res) => {
+    const params = new URL(req.url, 'http://127.0.0.1').searchParams;
+    requests.push([req.method, params.get('sessionId'), params.get('retryFailed')]);
+    handlers.push(app.route.handler(req, res));
+    if (params.get('retryFailed') === '1') manual.resolve();
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  let automatic;
+  const poller = panelPoller(app, (input, options) => {
+    automatic ??= options.signal;
+    return fetch(new URL(input, `http://127.0.0.1:${server.address().port}`), options);
+  });
+  const off = poller.subscribe('cold', 3000, state => {
+    if (!state.loading && !state.refreshing) done.resolve(state);
+  });
+  try {
+    const observation = await started.promise;
+    poller.refresh('cold');
+    assert.equal(automatic.aborted, true, 'the click must preempt the automatic preview');
+    await manual.promise;
+    assert.deepEqual(requests, [['GET', 'cold', null], ['GET', 'cold', '1']]);
+    assert.equal(observation.aborted, true);
+    await app.join('cold', dir);
+    release.resolve();
+    const { data, error } = await done.promise;
+    assert.equal(error, null);
+    assert.equal(data.sessions[0].preview, undefined);
+    assert.equal(data.sessions[0].servers[0].sharedSubscribers, 2);
+    assert.deepEqual([router.starts, router.lists, router.calls], [1, 1, []]);
+    assert.equal(peer.get('mcp__example__echo'), selected);
+  } finally {
+    off();
+    release.resolve();
+    await Promise.all(handlers);
+  }
+});
+
+test('refreshing a confirmed preview updates its directory but cannot re-list a newly active pool', { timeout: 12000 }, async t => {
+  const dir = project(t), router = await httpRouter(t);
+  writeConfig(dir, { url: router.url });
+  let cwd = project(t);
+  const app = mount(t, [dir], {}, { sessionPersistence: { stat: async () => ({ header: { cwd } }) } });
+  await app.wait('connected');
+  const queries = [];
+  const poller = panelPoller(app, async input => {
+    const url = new URL(input, 'http://127.0.0.1');
+    queries.push(Object.fromEntries(url.searchParams));
+    return Response.json(await app.status(url.search));
+  });
+  const ready = Promise.withResolvers();
+  let state;
+  t.after(poller.subscribe('cold', 3000, next => {
+    state = next;
+    if (!next.loading) ready.resolve();
+  }));
+  await ready.promise;
+  assert.equal(state.data.sessions[0].cwd, cwd);
+  cwd = dir;
+  await poller.refresh('cold');
+  assert.equal(state.data.sessions[0].cwd, dir);
+  assert.equal(state.data.sessions[0].preview, true);
+
+  // The agent starts before the click reaches the host, but the panel still shows the preview.
+  await app.join('cold', dir);
+  await poller.refresh('cold');
+  assert.equal(state.error, null);
+  assert.equal(state.refreshing, false);
+  assert.equal(state.data.sessions[0].sessionId, 'cold');
+  assert.equal(state.data.sessions[0].preview, undefined);
+  assert.equal(state.data.sessions[0].servers[0].sharedSubscribers, 2);
+  assert.equal(router.lists, 1);
+  await poller.refresh('cold');
+  assert.equal(state.error, null);
+  assert.equal(state.refreshing, false);
+  assert.deepEqual([router.starts, router.lists, router.calls], [1, 2, []]);
+  assert.deepEqual(queries, [
+    { sessionId: 'cold' }, { sessionId: 'cold', refreshPreview: '1' },
+    { sessionId: 'cold', refreshPreview: '1' }, { sessionId: 'cold', retryFailed: '1' },
+  ]);
 });

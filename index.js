@@ -1589,7 +1589,6 @@ export function apply(ctx, rawConfig = {}) {
 
   async function lookupSession(request, refresh) {
     const { sid } = request;
-    if (refresh) invalidatePreview(sid);
     if (!states.has(sid)) {
       const agent = ctx.get('agents')?.get?.(sid);
       // Capture the visit before waiting for its initial scan, even if the
@@ -1599,16 +1598,18 @@ export function apply(ctx, rawConfig = {}) {
     while (!disposed && !request.closed) {
       const state = states.get(sid);
       if (state) {
-        let target;
         if (refresh) {
           const dir = currentDirectory(state.agent.session);
           const scan = requestScan([...states.values()].filter(s => s === state || (dir && s.visit.dir === dir)));
           // Honor a move before the click, even if the host missed the event.
-          target = updateDirectory(state, scan, dir);
+          const target = updateDirectory(state, scan, dir);
           await scan;
+          if (!request.closed && !state.disposed && state.visit === target) {
+            await refreshPools(Array.from(state.servers.values(), entry => entry.pool));
+          }
         }
         await waitForWorkspaces([state]);
-        if (!state.disposed) return { selected: [state], refresh: target === state.visit };
+        if (!state.disposed) return state;
       } else {
         // A new workspace, agent or explicit refresh supersedes both the
         // directory observation and any file read based on that observation.
@@ -1619,25 +1620,31 @@ export function apply(ctx, rawConfig = {}) {
           const cwd = await resolveCwdForSession(sid, signal);
           signal.throwIfAborted();
           const preview = await buildPreviewState(sid, cwd);
-          if (!signal.aborted) return { selected: [preview], refresh: false };
+          if (!signal.aborted) return preview;
         } catch (err) {
           if (!signal.aborted) throw err;
         }
       }
-      // The reply follows the latest session, but an earlier preview must not
-      // invalidate its cache, retry connections or refresh its shared catalog.
+      // A preview can become live, or an agent can exit during tools/list.
+      // Follow the current session for the reply, never for another refresh.
       refresh = false;
     }
     throw new Error('session lookup cancelled');
   }
 
-  async function selectSessions(sid, refresh, res) {
+  async function selectSessions(params, res) {
+    const sid = params.get('sessionId');
+    const refresh = params.get('retryFailed') === '1';
     if (!sid) {
       if (refresh) await requestScan(states.values());
       else await scanTask;
       const selected = [...states.values()].filter(s => !s.disposed);
       await waitForWorkspaces(selected);
-      return { selected, refresh };
+      if (refresh) {
+        await refreshPools(pools.values());
+        await waitForWorkspaces(selected);
+      }
+      return selected;
     }
     const request = { sid, closed: false };
     const cancel = () => {
@@ -1646,7 +1653,9 @@ export function apply(ctx, rawConfig = {}) {
     };
     res.once?.('close', cancel);
     try {
-      return await withTimeoutReject(lookupSession(request, refresh), 12000, 'session lookup timed out');
+      const previewOnly = params.get('refreshPreview') === '1';
+      if (refresh || previewOnly) invalidatePreview(sid);
+      return [await withTimeoutReject(lookupSession(request, refresh && !previewOnly), 12000, 'session lookup timed out')];
     } catch (err) {
       cancel();
       throw err;
@@ -1679,17 +1688,11 @@ export function apply(ctx, rawConfig = {}) {
         });
         if (req.method === 'HEAD') { res.end(); return; }
         try {
-          const url = new URL(req.url || '/', 'http://127.0.0.1');
-          const sid = url.searchParams.get('sessionId');
-          const summaryOnly = url.searchParams.get('summary') === '1';
-          const { selected, refresh } = await selectSessions(sid, url.searchParams.get('retryFailed') === '1', res);
-          if (refresh) {
-            const scope = sid ? [...selected[0].servers.values()].map(entry => entry.pool) : pools.values();
-            await refreshPools(scope);
-            await waitForWorkspaces(selected);
-          }
+          const params = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
+          const selected = await selectSessions(params, res);
+          const summaryOnly = params.get('summary') === '1';
           // Deduplicate by pool identity within this request, without exposing pool keys.
-          const compact = !sid && !summaryOnly && url.searchParams.get('compact') === '1';
+          const compact = !params.get('sessionId') && !summaryOnly && params.get('compact') === '1';
           const attached = { connected: new Set(), sleeping: new Set(), catalogs: compact ? new Map() : null };
           const sessions = selected.filter(s => !s.disposed).map((s) => buildSnapshot(s, summaryOnly, attached));
           const connections = { connected: attached.connected.size, sleeping: attached.sleeping.size };
