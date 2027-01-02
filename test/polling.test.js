@@ -65,15 +65,74 @@ test('opening details during a summary fetch waits for a full snapshot', async (
   assert.equal(requests[0].summary, true);
   let current;
   const panel = poller.subscribe('a', 3000, state => { current = state; });
-  requests[0].resolve({ ok: true, sessions: [{ summary: {} }] });
+  const compact = { ok: true, sessions: [{ summary: {} }] };
+  requests[0].resolve(compact);
   await tick();
   assert.equal(current.loading, true);
   assert.equal(current.data, null);
+  assert.equal(current.countData, compact);
   assert.equal(requests[1].summary, false);
   requests[1].resolve(success);
   await tick();
   assert.equal(current.data, success);
   panel(); header();
+});
+
+test('details retain only confirmed counts from a same-scope summary through failure and recovery', async t => {
+  const { poller, requests, tick } = setup(t);
+  const header = poller.subscribe('a', 5000, () => {});
+  const summary = { ok: true, connections: { connected: 0, sleeping: 1 },
+    sessions: [{ sessionId: 'a', summary: { sleepingServers: 1, loadedTools: 3 } }] };
+  await tick();
+  requests[0].resolve(summary);
+  await tick();
+  let state;
+  const panel = poller.subscribe('a', 3000, next => { state = next; });
+  assert.equal(state.data, null);
+  assert.equal(state.loading, true);
+  assert.equal(state.countData, summary);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].summary, false);
+  requests[1].reject(new Error('offline'));
+  await tick();
+  assert.equal(state.error, 'loadNetwork');
+  assert.equal(state.loading, false);
+  assert.equal(state.data, null);
+  assert.equal(state.countData, summary);
+  await tick(3000);
+  requests[2].resolve(success);
+  await tick();
+  assert.equal(state.data, success);
+  assert.equal(state.countData, undefined);
+  assert.equal(state.error, null);
+  assert.deepEqual(requests.map(r => r.summary), [true, false, false]);
+  panel(); header();
+});
+
+test('summary counts do not cross sessions, the all-sessions scope or the last unsubscribe', async t => {
+  const { poller, requests, tick } = setup(t);
+  const header = poller.subscribe('a', 5000, () => {});
+  await tick();
+  const summary = { ok: true, sessions: [{ sessionId: 'a', summary: { connectedServers: 2 } }] };
+  requests[0].resolve(summary);
+  await tick();
+  let state;
+  for (const key of ['b', '', 'a']) {
+    const off = poller.subscribe(key, 3000, next => { state = next; });
+    assert.equal(state.key, key);
+    assert.equal(state.loading, true);
+    assert.equal(state.data, null);
+    assert.equal(state.countData, key === 'a' ? summary : undefined);
+    off();
+    await tick();
+  }
+  header();
+  const off = poller.subscribe('a', 3000, next => { state = next; });
+  assert.equal(state.countData, undefined);
+  assert.equal(state.data, null);
+  off();
+  await tick();
+  assert.deepEqual(requests.map(r => r.key), ['a', 'b', '', 'a', 'a']);
 });
 
 test('timeout, business and network failures end loading and retain the last good snapshot', async (t) => {
@@ -192,6 +251,30 @@ test('details publish when the same server gains or loses the Magpie hub marker'
   return checkSnapshotChange(t, 'a', 3000, snapshot(server), snapshot({ ...server, magpieHub: true }));
 });
 
+test('summary publishes a catalog warning and its recovery without changing connection counts', t => {
+  const summary = { connectedServers: 1 };
+  const frame = summary => ({ sessions: [{ sessionId: 'a', summary }] });
+  return checkSnapshotChange(t, 'a', 5000, frame(summary), frame({ ...summary, staleCatalogs: 1 }));
+});
+
+test('a name conflict count appears and clears without changing connections', t => {
+  const frame = fields => ({ sessions: [{ sessionId: 'a', summary: { connectedServers: 2, ...fields } }] });
+  return checkSnapshotChange(t, 'a', 5000, frame({}), frame({ nameConflicts: 1 }));
+});
+
+test('details compare conflict names by value, including a switch to the loader at the same count', t => {
+  const frame = name => ({ sessions: [{ sessionId: 'a', summary: { connectedServers: 2, nameConflicts: 1 },
+    servers: [{ serverName: 'hub', status: 'connected', nameConflicts: [name] }] }] });
+  return checkSnapshotChange(t, 'a', 3000, frame('mcp__hub__repo__list'), frame('mcp__hub__load_tools'));
+});
+
+test('details update when only the server with a stale catalog changes', t => {
+  const servers = ['one', 'two'].map(serverName => ({ serverName, status: 'connected', tools: [] }));
+  const frame = index => ({ sessions: [{ sessionId: 'a', summary: { connectedServers: 2, staleCatalogs: 1 },
+    servers: servers.map((server, i) => i === index ? { ...server, catalogStale: true } : server) }] });
+  return checkSnapshotChange(t, 'a', 3000, frame(0), frame(1));
+});
+
 for (const [view, intervalMs] of [['header', 5000], ['details panel', 3000]]) {
   const session = {
     sessionId: 'a',
@@ -225,6 +308,8 @@ test('an empty summary still upgrades to a complete snapshot when details open',
   const updates = [];
   const panel = poller.subscribe('a', 3000, s => updates.push(s));
   assert.equal(updates[0].loading, true);
+  assert.equal(updates[0].data, null);
+  assert.deepEqual(updates[0].countData.sessions, []);
   assert.equal(requests[1].summary, false);
   requests[1].resolve({ ok: true, sessions: [] });
   await tick();

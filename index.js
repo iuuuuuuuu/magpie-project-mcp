@@ -339,9 +339,8 @@ export function apply(ctx, rawConfig = {}) {
       if (state.disposed) continue;
       const entry = state.servers.get(pool.serverName);
       if (entry?.pool !== pool || (!changed && !entry.needsSync)) continue;
-      try { syncSessionEntry(state, pool.serverName, entry); } catch (err) {
-        safeWarn(`magpie-project-mcp: sync session ${state.id} tools for ${pool.serverName} failed: ${errText(err)}`);
-      }
+      syncSessionEntry(state, entry);
+      reconcileConflicts(state);
     }
   }
 
@@ -629,8 +628,8 @@ export function apply(ctx, rawConfig = {}) {
   // Per-session tool registration (each session owns its loader & loaded names)
   // ---------------------------------------------------------------------------
 
-  function makeLoaderTool(state, name, entry) {
-    const loaderPublicName = publicToolName(name, 'load_tools');
+  function makeLoaderTool(state, entry) {
+    const { serverName: name, loaderName: loaderPublicName } = entry;
     return defineTool({
       name: loaderPublicName,
       description: `Add tools from MCP server ${name} to your tool list. The system prompt lists them under "On-demand tools from MCP server ${name}".`,
@@ -653,56 +652,85 @@ export function apply(ctx, rawConfig = {}) {
     });
   }
 
-  function registerTool(toolsSvc, entry, item) {
-    const definition = mcpClient.createMcpToolDefinition(ctx, {
-      ...item,
-      call: (args, exec) => poolCall(entry, item, args, exec),
-    });
-    entry.registrations.set(item.rawName, { item, dispose: toolsSvc.register(definition) });
+  // DSH loaders and business tools share a name table within one agent. Do not
+  // probe the host registry (which also contains inherited definitions).
+  function nameAvailable(state, entry, item) {
+    const name = item?.name ?? entry.loaderName;
+    if (!state.nameOwners.has(name)) return true;
+    if (!state.conflicts.has(entry)) state.conflicts.set(entry, new Map());
+    state.conflicts.get(entry).set(name, item?.rawName ?? 'load_tools');
+    return false;
   }
 
-  function unregisterTool(dispose, name) {
+  function registerTool(state, entry, toolsSvc, item) {
+    const definition = item ? mcpClient.createMcpToolDefinition(ctx, {
+      ...item,
+      call: (args, exec) => poolCall(entry, item, args, exec),
+    }) : makeLoaderTool(state, entry);
+    const dispose = toolsSvc.register(definition);
+    state.nameOwners.set(definition.name, entry);
+    if (item) entry.registrations.set(item.rawName, { item, dispose });
+    else entry.loaderDispose = dispose;
+  }
+
+  function unregisterTool(state, dispose, name) {
+    state.nameOwners.delete(name);
     try { dispose(); } catch (err) {
       safeWarn(`magpie-project-mcp: could not unregister ${name}: ${redactSecretText(errText(err))}`);
     }
   }
 
-  /** Synchronous per-session sync of loader + registered business tools from the pool's current catalog. */
-  function syncSessionEntry(state, name, entry) {
+  function syncSessionEntry(state, entry) {
     if (state.disposed || entry.disposed) return;
-    const pool = entry.pool;
+    const { pool, loaderName } = entry;
     entry.needsSync = true;
-    const toolsSvc = getToolsSvc(state);
-    if (!toolsSvc) return;
-    const isOnDemand = pool.meta.toolLoading !== 'eager';
-
-    if (isOnDemand) {
-      if (!entry.loaderDispose) {
-        entry.loaderDispose = toolsSvc.register(makeLoaderTool(state, name, entry));
-      }
-    } else if (entry.loaderDispose) {
-      unregisterTool(entry.loaderDispose, `${name}/load_tools`);
-      entry.loaderDispose = null;
+    let toolsSvc;
+    try { toolsSvc = getToolsSvc(state); } catch (err) {
+      safeWarn(`magpie-project-mcp: registry unavailable: ${redactSecretText(errText(err))}`);
+      return;
     }
-
-    const want = isOnDemand ? entry.loadedToolNames : pool.tools;
-    if (isOnDemand) {
+    if (!toolsSvc) return;
+    entry.needsSync = false;
+    function restore(item) {
+      if (!nameAvailable(state, entry, item)) return;
+      try {
+        registerTool(state, entry, toolsSvc, item);
+      } catch (err) {
+        entry.needsSync = true;
+        safeWarn(`magpie-project-mcp: could not register ${item?.name ?? loaderName}: ${redactSecretText(errText(err))}`);
+      }
+    }
+    if (loaderName && !entry.loaderDispose) restore();
+    const want = loaderName ? entry.loadedToolNames : pool.tools;
+    if (loaderName) {
       for (const rn of want) if (!pool.tools.has(rn)) want.delete(rn);
     }
     for (const [rn, registration] of entry.registrations) {
       if (want.has(rn) && pool.tools.get(rn) === registration.item) continue;
       entry.registrations.delete(rn);
-      unregisterTool(registration.dispose, registration.item.name);
+      unregisterTool(state, registration.dispose, registration.item.name);
     }
     for (const rn of want.keys()) {
-      if (entry.registrations.has(rn)) continue;
-      try {
-        registerTool(toolsSvc, entry, pool.tools.get(rn));
-      } catch (err) {
-        safeWarn(`magpie-project-mcp: could not register ${name}/${rn} in session ${state.id}: ${redactSecretText(errText(err))}`);
-      }
+      if (!entry.registrations.has(rn)) restore(pool.tools.get(rn));
     }
-    entry.needsSync = entry.registrations.size !== want.size;
+  }
+
+  // Check after replacement, not during unregister: a new schema keeps the
+  // original owner. A refused on-demand choice was never added to its wanted set.
+  function reconcileConflicts(state) {
+    for (const [entry, names] of state.conflicts) {
+      let released = false;
+      for (const [name, raw] of names) {
+        const owner = state.nameOwners.get(name);
+        if (owner === entry || (raw !== 'load_tools' && !entry.pool.tools.has(raw))) names.delete(name);
+        else if (!owner) {
+          names.delete(name);
+          released = true;
+        }
+      }
+      if (!names.size) state.conflicts.delete(entry);
+      if (released) syncSessionEntry(state, entry);
+    }
   }
 
   async function handleLoadTools(state, name, entry, args, exec) {
@@ -736,17 +764,22 @@ export function apply(ctx, rawConfig = {}) {
     const toolsSvc = getToolsSvc(state);
     if (!toolsSvc) throw new Error('Tool registry service is unavailable in this session');
 
-    const loaded = [];
-    const present = [];
+    const pending = [], present = [];
     for (const rawName of requested) {
       const item = pool.tools.get(rawName);
-      if (entry.registrations.has(rawName)) {
-        present.push(item.name);
-        continue;
-      }
+      if (entry.registrations.has(rawName)) present.push(item.name);
+      else pending.push(item);
+    }
+    // Reject a known conflict before partially applying a multi-tool request.
+    const blocked = pending.filter(item => !nameAvailable(state, entry, item));
+    if (blocked.length) {
+      throw new Error(`MCP tool name conflict: ${blocked.map(item => item.name).join(', ')} already in use by another project server.`);
+    }
+    const loaded = [];
+    for (const item of pending) {
       try {
-        registerTool(toolsSvc, entry, item);
-        entry.loadedToolNames.add(rawName);
+        registerTool(state, entry, toolsSvc, item);
+        entry.loadedToolNames.add(item.rawName);
         loaded.push(item.name);
       } catch (err) {
         throw new Error(`Could not load tool ${item.name}: ${redactSecretText(errText(err))}`);
@@ -765,11 +798,12 @@ export function apply(ctx, rawConfig = {}) {
 
   function detachSessionEntry(state, name, entry) {
     entry.disposed = true;
+    state.conflicts.delete(entry);
     if (entry.loaderDispose) {
-      unregisterTool(entry.loaderDispose, `${name}/load_tools`);
+      unregisterTool(state, entry.loaderDispose, entry.loaderName);
       entry.loaderDispose = null;
     }
-    for (const { item, dispose } of entry.registrations.values()) unregisterTool(dispose, item.name);
+    for (const { item, dispose } of entry.registrations.values()) unregisterTool(state, dispose, item.name);
     entry.registrations.clear();
     entry.loadedToolNames.clear();
 
@@ -1093,24 +1127,22 @@ export function apply(ctx, rawConfig = {}) {
           pool,
           meta: { ...d.meta, transport: d.resolved.transport, toolLoading: d.resolved.toolLoading },
           loadedToolNames: new Set(),
+          loaderName: pool.meta.toolLoading === 'eager' ? null : publicToolName(name, 'load_tools'),
           loaderDispose: null,
           registrations: new Map(),
           disposed: false,
         };
         state.servers.set(name, entry);
         // Register loader immediately so the entry point is present even before first connect finishes.
-        try { syncSessionEntry(state, name, entry); } catch (err) {
-          safeWarn(`magpie-project-mcp: initial tool registration failed for ${name}: ${errText(err)}`);
-        }
+        syncSessionEntry(state, entry);
         if (newPool) startBackgroundConnect(pool);
         safeInfo(`magpie-project-mcp: session ${state.id} subscribed to shared pool ${name} (now ${pool.subscribers.size} subscriber(s))`);
       } else if (entry.needsSync) {
         // Catalogue changes sync subscribers directly. Only retry incomplete registrations.
-        try { syncSessionEntry(state, name, entry); } catch (err) {
-          safeWarn(`magpie-project-mcp: tool sync failed for ${name}: ${errText(err)}`);
-        }
+        syncSessionEntry(state, entry);
       }
     }
+    reconcileConflicts(state);
   }
 
   // ---------------------------------------------------------------------------
@@ -1213,6 +1245,10 @@ export function apply(ctx, rawConfig = {}) {
         summary.failedServers++;
       }
     }
+    if (state.conflicts?.size) {
+      summary.nameConflicts = 0;
+      for (const names of state.conflicts.values()) summary.nameConflicts += names.size;
+    }
     const base = { sessionId: state.id, preview: isPreview || undefined, summary, configError: state.configError || undefined };
     // Never enumerate tools for a collapsed header.
     if (summaryOnly) return base;
@@ -1221,6 +1257,7 @@ export function apply(ctx, rawConfig = {}) {
     const names = new Set([...state.servers.keys(), ...state.invalid.keys()]);
     for (const name of names) {
       const entry = state.servers.get(name) || null;
+      const conflicts = state.conflicts?.get(entry);
       const invalid = entry ? null : state.invalid.get(name);
       const pool = entry?.pool || null;
       const meta = entry?.meta || invalid?.meta || { rawKey: name, sourceFile: '', target: '' };
@@ -1252,6 +1289,7 @@ export function apply(ctx, rawConfig = {}) {
         status: status || 'connecting',
         error: serverError,
         catalogStale: pool?.catalogStale || undefined,
+        nameConflicts: conflicts ? [...conflicts.keys()].sort() : undefined,
         attempt: pool?.attempt || 0,
         maxAttempts: pool?.retryTimer ? BACKOFF_MS.length : 0,
         nextRetryAtMs: pool?.nextRetryAtMs || 0,
@@ -1422,6 +1460,8 @@ export function apply(ctx, rawConfig = {}) {
       sources: new Map(),
       servers: new Map(),
       invalid: new Map(),
+      nameOwners: new Map(),
+      conflicts: new Map(),
       watchedDirs: new Set(),
       disposed: false,
     };

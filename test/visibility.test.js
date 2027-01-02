@@ -13,11 +13,11 @@ assert.ok(dictStart > 0 && dictEnd > dictStart);
 assert.ok(start > 0 && end > start);
 const {
   zh, en, summarize, connectionValues, connectionLabels, summaryMaxHeight, placeSummary,
-  matchingServers, groupSources, selectView,
+  matchingServers, groupSources, selectView, hasFullName, warningCount, projectWarning, readWarning, toolStatusFor,
 } = runInNewContext(
   script.slice(dictStart, dictEnd) + script.slice(start, end) +
   '({ zh, en, summarize, connectionValues, connectionLabels, summaryMaxHeight, placeSummary, ' +
-  'matchingServers, groupSources, selectView })',
+  'matchingServers, groupSources, selectView, hasFullName, warningCount, projectWarning, readWarning, toolStatusFor })',
 );
 
 const host = { servers: [{ name: 'files', toolCount: 30 }] };
@@ -74,6 +74,22 @@ test('icon values keep numeric counts and distinguish missing access, loading an
   assert.deepEqual(values(null, null), { dsh: null, project: '…' });
   assert.deepEqual(values(null, { loading: true }, 'loadNetwork'), { dsh: '…', project: '—' });
   assert.deepEqual(values(null, { error: true }), { dsh: '—', project: '…' });
+});
+
+test('unavailable details distinguish retained summary counts, a previous full result and no data', () => {
+  const compact = { connections: { connected: 0, sleeping: 1 }, sessions: [{ summary }] };
+  const counts = summarize(compact, host);
+  assert.deepEqual({ ...connectionValues(counts, host, 'loadNetwork') }, { dsh: 1, project: 0 });
+  assert.equal(counts.loaded, 2);
+  for (const dict of [zh, en]) {
+    const t = key => dict[key];
+    assert.equal(readWarning(null, null, t, compact), null);
+    assert.equal(readWarning('loadNetwork', null, t, compact), dict.loadNetwork + ' ' + dict.staleCounts);
+    assert.equal(readWarning('loadNetwork', { sessions: [] }, t), dict.loadNetwork + ' ' + dict.stale);
+    assert.equal(readWarning('loadNetwork', null, t), dict.loadNetwork);
+  }
+  assert.match(zh.staleCounts, /项目计数.*上次/);
+  assert.match(en.staleCounts, /Project counts.*last successful/);
 });
 
 test('hover summary centers flush below or above the trigger and stays inside narrow viewports', () => {
@@ -147,6 +163,130 @@ test('search the loaded subset of a sleeping service by source, tool, descriptio
   assert.deepEqual(results('sleeping', 'report'), [['router', pending.rawName], ['quiet', pending.rawName]]);
 });
 
+test('short queries ignore the public namespace but still find names, descriptions and normalized public names', () => {
+  const plain = { rawName: 'list', fullName: 'mcp__box__list', loaded: true };
+  const named = { rawName: 'check', fullName: 'mcp__box__check', description: 'MCP help' };
+  const described = { rawName: 'read.item', fullName: 'mcp__box__read_item_123456789012', description: 'Records', loaded: true };
+  const server = { serverName: 'box', rawKey: 'Box!', status: 'connected', tools: [plain, named, described] };
+  const data = { sessions: [{ servers: [server] }] };
+  const search = (text, filter = 'all') => selectView(data, null, false, filter, text).blocks[0]?.matches[0];
+  assert.deepEqual([...search(' C ').tools], [named, described]);
+  assert.deepEqual([...search('mcp').tools], [named]);
+  assert.equal(search('mcp__'), undefined);
+  assert.equal(search('mcp', 'loaded'), undefined);
+  assert.equal(search('box!').defaultOpen, false);
+  for (const text of [described.rawName, described.fullName.toUpperCase(), 'read_item']) {
+    const match = search(text, 'loaded');
+    assert.equal(match.defaultOpen, true);
+    assert.deepEqual([...match.tools], [described]);
+  }
+});
+
+test('only a distinct public name enables the full-name disclosure in the visible source', () => {
+  const { groups } = groupSources(idle, [kept, pending]);
+  assert.equal(groups.get('media').some(hasFullName), true);
+  assert.equal(groups.get('docs').some(hasFullName), false);
+  assert.equal(hasFullName({ rawName: 'read', fullName: 'read' }), false);
+  assert.equal(hasFullName({ rawName: 'read', fullName: '' }), false);
+  assert.equal(zh['tool.showFullNames'], '显示完整工具名');
+  assert.equal(zh['tool.hideFullNames'], '隐藏完整工具名');
+  assert.equal(en['tool.showFullNames'], 'Show full tool names');
+  assert.equal(en['tool.hideFullNames'], 'Hide full tool names');
+});
+
+test('a configuration warning stays visible without counting as a filtered result or an empty project', () => {
+  const session = { configError: true, servers: [] };
+  const data = { sessions: [session] };
+  const view = (filter, text = '', status = host, error) => selectView(data, status, false, filter, text, error);
+  for (const [filter, text, expected] of [['all', 'missing', 'empty.filter'], ['loaded', '', 'scope.noLoaded'],
+    ['sleeping', '', 'empty.filter'], ['abnormal', '', 'empty.filter']]) {
+    const result = view(filter, text);
+    assert.equal(result.blocks[0].session, session);
+    assert.equal(result.blocks[0].matches.length, 0);
+    assert.equal(result.filtered, true);
+    assert.equal(result.empty, expected);
+  }
+  assert.equal(view('all', ' ').empty, undefined);
+  assert.equal(view('all', 'files').empty, undefined);
+  assert.equal(view('connected').empty, undefined);
+  assert.equal(view('connected', '', null).empty, 'scope.nothing');
+  assert.equal(view('connected', '', { error: true }).empty, undefined);
+  assert.equal(view('loaded', '', null, 'loadNetwork').empty, undefined);
+  assert.equal(selectView(null, null, false, 'all', 'missing').empty, undefined);
+});
+
+for (const signal of ['staleCatalogs', 'nameConflicts']) {
+  test(`${signal} stays visible on a filter miss without hiding the reset, and clears on recovery`, () => {
+    const session = { sessionId: 'a', summary: { connectedServers: 1, [signal]: 1 }, servers: [active] };
+    const view = (filter, search) => selectView({ sessions: [session] }, null, true, filter, search);
+    for (const [filter, search] of [['all', 'missing'], ['abnormal', '']]) {
+      const { blocks, filtered, empty } = view(filter, search);
+      assert.equal(blocks.length, 1);
+      assert.equal(blocks[0].session, session);
+      assert.equal(blocks[0].matches.length, 0);
+      assert.equal(filtered, true);
+      assert.equal(empty, 'empty.filter');
+    }
+    assert.equal(view('connected', '').empty, undefined);
+    delete session.summary[signal];
+    assert.equal(view('all', 'missing').blocks.length, 0);
+  });
+}
+
+test('only the server blocked by a public name shows a conflict, even when a filter hides that server', () => {
+  const fullName = 'mcp__hub__repo__list';
+  const owner = { ...active, serverName: 'hub__repo', tools: [{ rawName: 'list', fullName, loaded: true }] };
+  const tool = { rawName: 'repo__list', fullName, loaded: false };
+  const waiting = { serverName: 'hub', status: 'connected', tools: [tool], nameConflicts: [fullName] };
+  const session = { summary: { connectedServers: 2, loadedTools: 1, nameConflicts: 1 }, servers: [owner, waiting] };
+  const data = { sessions: [session] };
+  const counts = summarize(data, null);
+  assert.deepEqual([counts.project, counts.loaded, counts.abnormal], [2, 1, 0]);
+  const [block] = selectView(data, null, false, 'loaded', '').blocks;
+  assert.deepEqual(Array.from(block.matches, m => m.server), [owner]);
+  assert.deepEqual(block.session.servers[1].nameConflicts, [fullName]);
+  assert.equal(toolStatusFor(owner)(owner.tools[0]), 'tool.loaded');
+  assert.equal(toolStatusFor(waiting)(tool), 'tool.nameConflict');
+  assert.equal(toolStatusFor(waiting)({ fullName: 'mcp__hub__other' }), 'tool.onDemand');
+  assert.equal(toolStatusFor({ ...waiting, nameConflicts: undefined })(tool), 'tool.onDemand');
+  assert.equal(zh['tool.nameConflict'], '名称冲突，未加载');
+  assert.equal(en['tool.nameConflict'], 'Not loaded: name conflict');
+  assert.equal(zh['summary.nameConflicts'], '工具名冲突');
+  assert.equal(en['summary.nameConflicts'], 'Tool name conflicts');
+  assert.match(zh['hint.nameConflicts'], /服务名.*刷新/);
+  assert.match(en['hint.nameConflicts'], /Rename.*refresh/);
+});
+
+test('a blocked loader affects only unloaded tools of that exact normalized server', () => {
+  const tool = { rawName: 'read', fullName: 'mcp__a-b__read', loaded: false };
+  const service = { rawKey: 'a b', serverName: 'a-b', nameConflicts: ['mcp__a-b__load_tools'] };
+  const statusFor = toolStatusFor(service);
+  assert.equal(zh[statusFor(tool)], '加载器名称冲突，未加载');
+  assert.equal(en[statusFor(tool)], 'Not loaded: loader name conflict');
+  assert.equal(statusFor({ ...tool, loaded: true }), 'tool.loaded');
+  assert.equal(toolStatusFor({ ...service, nameConflicts: ['mcp__a-b__repo__load_tools'] })(tool), 'tool.onDemand');
+});
+
+test('a stale catalog stays connected, searchable and loaded without counting as a failed connection', () => {
+  const server = { ...active, catalogStale: true };
+  const session = { summary: { connectedServers: 1, staleCatalogs: 1, loadedTools: 1 }, servers: [server] };
+  const counts = summarize({ sessions: [session] }, null);
+  assert.equal(warningCount(session, 'staleCatalogs', k => zh[k]), '工具目录刷新失败 1');
+  assert.equal(warningCount(session, 'staleCatalogs', k => en[k]), 'Catalog refresh failures 1');
+  assert.equal(warningCount({ summary }, 'staleCatalogs', k => zh[k]), null);
+  assert.equal(warningCount(undefined, 'staleCatalogs', k => en[k]), null);
+  assert.match(zh.catalogStale, /刷新失败.*上次/);
+  assert.match(en.catalogStale, /refresh failed.*last known/);
+  assert.equal(counts.project, 1);
+  assert.equal(counts.abnormal, 0);
+  assert.equal(matchingServers(session, 'abnormal', '').length, 0);
+  for (const filter of ['all', 'connected', 'loaded']) {
+    const [match] = matchingServers(session, filter, 'list');
+    assert.equal(match.server.catalogStale, true);
+    assert.deepEqual([...match.tools], active.tools);
+  }
+});
+
 test('only a confirmed hub groups 47 prefixed tools by five sources, leaving the router tool separate', () => {
   const prefixes = ['wiki', 'media', 'git-tools', 'calc', 'docs_2'];
   const tools = Array.from({ length: 47 }, (_, i) => ({ rawName: `${prefixes[i % 5]}__tool_${i}` }));
@@ -198,4 +338,16 @@ test('service searches stay compact; tool hits, retained registrations and match
   assert.equal(details.tools.length, 0);
   assert.equal(first('loaded', 'workspace'), undefined);
   assert.equal(selectView({ sessions }, host, false, 'connected', ' FILES ').connected[0].name, 'files');
+});
+
+test('header warnings use summary counts without loading tools or changing connections', () => {
+  const data = { sessions: [{ summary: { connectedServers: 2, nameConflicts: 2, staleCatalogs: 1 } }] };
+  assert.equal(projectWarning(data, null, k => zh[k]), '工具目录刷新失败 1 · 工具名冲突 2');
+  assert.equal(projectWarning(data, null, k => en[k]), 'Catalog refresh failures 1 · Tool name conflicts 2');
+  delete data.sessions[0].summary.staleCatalogs;
+  assert.equal(projectWarning(data, null, k => zh[k]), '工具名冲突 2');
+  delete data.sessions[0].summary.nameConflicts;
+  assert.equal(projectWarning(data, null, k => en[k]), '');
+  assert.equal(summarize(data, null).project, 2);
+  assert.equal(projectWarning(null, 'loadNetwork', k => en[k]), en.loadNetwork);
 });

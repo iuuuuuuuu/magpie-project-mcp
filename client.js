@@ -31,6 +31,13 @@ window.__ModuleLoader__.load({
       'loadUnavailable': '暂时无法读取 MCP 状态，请稍后重试。',
       'loadNetwork': '无法连接到 MCP 状态服务，请检查连接。',
       'stale': '当前显示上次读取的结果。',
+      'staleCounts': '项目计数来自上次读取的摘要。',
+      'summary.staleCatalogs': '工具目录刷新失败',
+      'catalogStale': '工具目录刷新失败，当前显示上次读取的目录。',
+      'summary.nameConflicts': '工具名冲突',
+      'hint.nameConflicts': '以下名称已被其他服务占用。请在项目配置中更改对应的服务名，然后刷新。',
+      'tool.nameConflict': '名称冲突，未加载',
+      'tool.loaderConflict': '加载器名称冲突，未加载',
       'empty.all': '所有会话均未挂载项目 MCP 服务。',
       'status.connected': '已连接',
       'status.connecting': '连接中',
@@ -46,6 +53,8 @@ window.__ModuleLoader__.load({
       'loadingMode.loaded-all': '已全量加载',
       'tool.loaded': '已加载',
       'tool.onDemand': '未加载',
+      'tool.showFullNames': '显示完整工具名',
+      'tool.hideFullNames': '隐藏完整工具名',
       'label.source': '配置文件',
       'label.target': '连接目标',
       'label.instructions': '服务说明',
@@ -107,6 +116,13 @@ window.__ModuleLoader__.load({
       'loadUnavailable': 'MCP status is unavailable. Try again shortly.',
       'loadNetwork': 'Cannot reach the MCP status service. Check your connection.',
       'stale': 'Showing the last known status.',
+      'staleCounts': 'Project counts are from the last successful summary.',
+      'summary.staleCatalogs': 'Catalog refresh failures',
+      'catalogStale': 'Tool catalog refresh failed. Showing the last known catalog.',
+      'summary.nameConflicts': 'Tool name conflicts',
+      'hint.nameConflicts': 'Other servers already use these names. Rename the affected servers in the project configuration, then refresh.',
+      'tool.nameConflict': 'Not loaded: name conflict',
+      'tool.loaderConflict': 'Not loaded: loader name conflict',
       'empty.all': 'No sessions have project MCP servers.',
       'status.connected': 'Connected',
       'status.connecting': 'Connecting',
@@ -122,6 +138,8 @@ window.__ModuleLoader__.load({
       'loadingMode.loaded-all': 'All loaded',
       'tool.loaded': 'Loaded',
       'tool.onDemand': 'Not loaded',
+      'tool.showFullNames': 'Show full tool names',
+      'tool.hideFullNames': 'Hide full tool names',
       'label.source': 'Config',
       'label.target': 'Target',
       'label.instructions': 'Instructions',
@@ -209,11 +227,11 @@ window.__ModuleLoader__.load({
       // the first difference without serializing the entire tool catalog.
       const summaryKeys = [
         'totalServers', 'connectedServers', 'sleepingServers', 'failedServers', 'reconnectingServers',
-        'totalTools', 'loadedTools', 'sleepingLoadedTools',
+        'totalTools', 'loadedTools', 'sleepingLoadedTools', 'staleCatalogs', 'nameConflicts',
       ];
       const serverKeys = [
         'serverName', 'rawKey', 'target', 'sourceFile', 'transport', 'status', 'error',
-        'instructions', 'magpieHub', 'loadingMode', 'toolCount', 'loadedToolCount',
+        'instructions', 'magpieHub', 'loadingMode', 'toolCount', 'loadedToolCount', 'catalogStale',
       ];
       function sameList(a, b, equal) {
         if (a === b) return true;
@@ -227,6 +245,7 @@ window.__ModuleLoader__.load({
       function sameServer(a, b) {
         return serverKeys.every(k => a[k] === b[k]) &&
           !!a.nextRetryAtMs === !!b.nextRetryAtMs && (a.attempt > 0) === (b.attempt > 0) &&
+          sameList(a.nameConflicts, b.nameConflicts, Object.is) &&
           sameList(a.tools, b.tools, sameTool);
       }
       function sameSession(a, b) {
@@ -239,8 +258,7 @@ window.__ModuleLoader__.load({
 
       function createGroup(key) {
         const listeners = new Map();
-        const initial = { key, data: null, error: null, loading: true };
-        let state = initial;
+        let state = { key, data: null, error: null, loading: true };
         let summaryData = false;
         let completedAt = null;
         let timer, deadline, controller;
@@ -251,8 +269,9 @@ window.__ModuleLoader__.load({
         const headerOnly = () => isHeader(Math.min(...listeners.values()));
         function snapshot(intervalMs) {
           if (isHeader(intervalMs)) return state;
-          const detail = summaryData && !state.error ? initial : state;
-          return { ...detail, data: summaryData ? null : detail.data, refreshing };
+          // A summary confirms counts for this key, never the contents of a panel.
+          if (summaryData) return { ...state, data: null, countData: state.data, loading: !state.error, refreshing };
+          return { ...state, refreshing };
         }
 
         function unchanged(summaryOnly, data, error) {
@@ -367,7 +386,8 @@ window.__ModuleLoader__.load({
     function useMcpStatus(sessionId, intervalMs) {
       const key = sessionId || '';
       const [state, setState] = React.useState(null);
-      React.useEffect(() => statusPoller.subscribe(key, intervalMs, setState), [key, intervalMs]);
+      // Read the shared snapshot before painting a newly opened panel or scope.
+      React.useLayoutEffect(() => statusPoller.subscribe(key, intervalMs, setState), [key, intervalMs]);
       return {
         ...(state?.key === key ? state : { data: null, error: null, loading: true }),
         refresh: () => statusPoller.refresh(key),
@@ -537,7 +557,9 @@ window.__ModuleLoader__.load({
 
     function matchingServers(session, filter, needle) {
       const matches = [];
-      const includes = text => text?.toLowerCase().includes(needle);
+      // Ignore the shared namespace unless the query explicitly names something after it.
+      const fullNameStart = /^mcp__./.test(needle) ? 0 : 'mcp__'.length;
+      const includes = (text, start) => text?.toLowerCase().includes(needle, start);
       for (const server of session.servers || []) {
         const { status } = server;
         if (filter === 'connected' || filter === 'sleeping') {
@@ -553,7 +575,7 @@ window.__ModuleLoader__.load({
         let defaultOpen = filter === 'loaded';
         let detailsOnly = false;
         if (needle && !includes(server.rawKey) && !includes(server.serverName)) {
-          tools = tools.filter(tool => includes(tool.rawName) || includes(tool.fullName) || includes(tool.description));
+          tools = tools.filter(tool => includes(tool.rawName) || includes(tool.fullName, fullNameStart) || includes(tool.description));
           if (!tools.length) {
             if (filter === 'loaded' || !(includes(server.target) || includes(server.instructions))) continue;
             detailsOnly = true;
@@ -582,17 +604,24 @@ window.__ModuleLoader__.load({
     }
 
     // A host hit does not suppress the empty project state in the default view.
-    function selectView(data, host, scopeAll, filter, search) {
+    function selectView(data, host, scopeAll, filter, search, error) {
       const needle = search.trim().toLowerCase();
       const showHost = filter === 'all' || filter === 'connected';
       const connected = showHost && host?.servers
         ? host.servers.filter(s => s.name.toLowerCase().includes(needle)) : [];
-      const blocks = (data?.sessions || []).map((session, i) => ({ session, i, matches: matchingServers(session, filter, needle) }))
-        .filter(({ session, matches }) => matches.length || session.configError || session.preview)
+      const blocks = (data?.sessions || []).map((session, i) => ({
+        session, i, matches: matchingServers(session, filter, needle),
+        warning: !!(session.configError || session.summary?.staleCatalogs || session.summary?.nameConflicts),
+      }))
+        .filter(b => b.matches.length || b.warning || b.session.preview)
         .sort((a, b) => (a.matches[0]?.priority ?? 4) - (b.matches[0]?.priority ?? 4));
       const filtered = !!needle || filter !== 'all';
+      const complete = data && !error && !(showHost && (host?.loading || host?.error));
+      // Keep warnings visible, but only a real match can satisfy a filter.
+      const hasResults = blocks.some(b => b.matches.length) ||
+        (filtered ? connected.length > 0 : blocks.some(b => b.warning));
       let empty;
-      if (!blocks.some(b => b.matches.length || b.session.configError) && (!filtered || !connected.length)) {
+      if (complete && !hasResults) {
         if (needle) empty = 'empty.filter';
         else if (filter === 'loaded') empty = 'scope.noLoaded';
         else if (filter === 'connected') empty = 'scope.nothing';
@@ -603,15 +632,56 @@ window.__ModuleLoader__.load({
       return { needle, connected, blocks, filtered, empty, showHost };
     }
 
-    function ToolList({ tools, t, empty }) {
+    function hasFullName(tool) {
+      return !!tool.fullName && tool.fullName !== tool.rawName;
+    }
+
+    function warningCount(session, key, t) {
+      const count = session?.summary?.[key];
+      return count ? t('summary.' + key) + ' ' + count : null;
+    }
+
+    function projectWarning(data, error, t) {
+      const session = data?.sessions[0];
+      return [
+        readWarning(error, data, t) || (data?.sessions.some(s => s.configError) && t('configError')),
+        warningCount(session, 'staleCatalogs', t),
+        warningCount(session, 'nameConflicts', t),
+      ].filter(Boolean).join(' · ');
+    }
+
+    function readWarning(error, data, t, countData) {
+      if (!error) return null;
+      const note = data ? 'stale' : countData ? 'staleCounts' : null;
+      return note ? t(error) + ' ' + t(note) : t(error);
+    }
+
+    function toolStatusFor(server) {
+      const names = server.nameConflicts && new Set(server.nameConflicts);
+      const loaderBlocked = names?.has('mcp__' + server.serverName + '__load_tools');
+      return tool => {
+        if (tool.loaded) return 'tool.loaded';
+        if (names?.has(tool.fullName)) return 'tool.nameConflict';
+        return loaderBlocked ? 'tool.loaderConflict' : 'tool.onDemand';
+      };
+    }
+
+    function ToolList({ server, tools, t, empty, showFullNames }) {
       if (!tools.length) return h('div', { style: noteStyle }, t(empty));
+      const statusFor = toolStatusFor(server);
+      function toolBadge(tool) {
+        const key = statusFor(tool);
+        return h(Badge, { text: t(key), color: tool.loaded ? C.ok : key === 'tool.onDemand' ? C.muted : C.warn });
+      }
       return h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 5, marginTop: 8,
         maxHeight: 'min(42vh, 360px)', overflowY: 'auto' } },
         tools.map(tool => h('div', { key: tool.fullName, style: { background: C.bg2, borderRadius: 6, padding: '6px 9px' } },
           h('div', { style: wrapStyle },
             h('code', { title: tool.fullName, style: { fontWeight: 600, overflowWrap: 'anywhere' } }, tool.rawName),
-            h(Badge, { text: t(tool.loaded ? 'tool.loaded' : 'tool.onDemand'), color: tool.loaded ? C.ok : C.muted }),
+            toolBadge(tool),
           ),
+          showFullNames && hasFullName(tool) ? h('code', { style: { ...noteStyle, display: 'block', color: C.text,
+            whiteSpace: 'normal', userSelect: 'all', WebkitUserSelect: 'all', cursor: 'text' } }, tool.fullName) : null,
           h('div', { style: { ...noteStyle, whiteSpace: 'pre-wrap' } }, tool.description || t('noDesc')),
         )),
       );
@@ -620,6 +690,7 @@ window.__ModuleLoader__.load({
     function ServerCard({ server, tools, preview, defaultOpen, detailsOnly, t }) {
       const [open, setOpen] = React.useState(defaultOpen);
       const [source, setSource] = React.useState(null);
+      const [showFullNames, setShowFullNames] = React.useState(false);
       const { status, loadedToolCount, toolCount } = server;
       const sleeping = status === 'sleeping';
       const color = statusColor(status);
@@ -666,6 +737,7 @@ window.__ModuleLoader__.load({
             title: t('expand'), style: choiceStyle(false) }, '+' + (retained.length - 4)) : null,
         ) : null,
         server.error ? h('div', { style: { ...noteStyle, color: C.err, whiteSpace: 'pre-wrap' } }, server.error) : null,
+        server.catalogStale ? h('div', { role: 'status', style: { ...noteStyle, color: C.warn } }, t('catalogStale')) : null,
         retry ? h('div', { style: { ...noteStyle, color: C.warn } }, t(retry)) : null,
         sources ? h('div', { style: { marginTop: 8 } },
           h('div', { style: { ...noteStyle, marginBottom: 4 } },
@@ -674,13 +746,19 @@ window.__ModuleLoader__.load({
             sourceButton(null), sources.names.map(sourceButton), sources.groups.has('') ? sourceButton('') : null),
         ) : null,
         open ? h(React.Fragment, null,
-          h('details', { open: detailsOnly || undefined, style: { ...noteStyle, marginTop: 9 } },
-            h('summary', { style: { cursor: 'pointer' } }, t('label.details') + ' · ' + server.transport),
-            server.target ? h('div', null, t('label.target') + ': ' + server.target) : null,
-            server.sourceFile ? h('div', null, t('label.source') + ': ' + server.sourceFile) : null,
-            server.instructions ? h('div', { style: { whiteSpace: 'pre-wrap' } }, t('label.instructions') + ': ' + server.instructions) : null,
+          h('div', { style: { ...wrapStyle, alignItems: 'baseline', marginTop: 8 } },
+            h('details', { open: detailsOnly || undefined, style: { ...noteStyle, flex: '1 1 160px', minWidth: 0, marginTop: 0 } },
+              h('summary', { style: { cursor: 'pointer' } }, t('label.details') + ' · ' + server.transport),
+              server.target ? h('div', null, t('label.target') + ': ' + server.target) : null,
+              server.sourceFile ? h('div', null, t('label.source') + ': ' + server.sourceFile) : null,
+              server.instructions ? h('div', { style: { whiteSpace: 'pre-wrap' } }, t('label.instructions') + ': ' + server.instructions) : null,
+            ),
+            !detailsOnly && list.some(hasFullName) ? h('button', {
+              type: 'button', 'aria-expanded': showFullNames, style: { ...choiceStyle(showFullNames), minHeight: 28 },
+              onClick: () => setShowFullNames(show => !show),
+            }, t(showFullNames ? 'tool.hideFullNames' : 'tool.showFullNames')) : null,
           ),
-          detailsOnly ? null : h(ToolList, { tools: list, t, empty: status === 'inactive' ? 'hint.inactive' : 'empty.tools' }),
+          detailsOnly ? null : h(ToolList, { server, tools: list, t, showFullNames, empty: status === 'inactive' ? 'hint.inactive' : 'empty.tools' }),
         ) : null,
       );
     }
@@ -712,16 +790,29 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // Use all affected servers in this session, not just the current filter hits.
+    function NameConflicts({ session, t }) {
+      return h('div', { role: 'status', style: { ...noteStyle, color: C.warn, marginBottom: 6 } },
+        h(Badge, { text: warningCount(session, 'nameConflicts', t), color: C.warn }),
+        ' ', t('hint.nameConflicts'),
+        h('div', { style: { maxHeight: 'min(22vh, 128px)', overflowY: 'auto' } },
+          session.servers?.map(s => s.nameConflicts?.length ? h('div', { key: s.serverName },
+            (s.rawKey || s.serverName) + ': ',
+            h('code', { style: { whiteSpace: 'normal', overflowWrap: 'anywhere', userSelect: 'text' } }, s.nameConflicts.join(' · ')),
+          ) : null)),
+      );
+    }
+
     function StatusBody({ propsSessionId, t }) {
       const [scopeAll, setScopeAll] = React.useState(!propsSessionId);
       const [search, setSearch] = React.useState('');
       const [filter, setFilter] = React.useState('all');
       const effectiveId = scopeAll ? undefined : propsSessionId;
-      const { data, error, loading, refreshing, refresh } = useMcpStatus(effectiveId, 3000);
+      const { data, countData = data, error, loading, refreshing, refresh } = useMcpStatus(effectiveId, 3000);
       const host = useHostConnections();
-      const counts = summarize(data, host);
+      const counts = summarize(countData, host);
       const connections = connectionLabels(counts, host, error, t).join(' · ');
-      const { needle, connected, blocks, filtered, empty, showHost } = selectView(data, host, scopeAll, filter, search);
+      const { needle, connected, blocks, filtered, empty, showHost } = selectView(data, host, scopeAll, filter, search, error);
       const busy = loading || (showHost && host?.loading);
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10, minHeight: 0, flex: 1 } },
@@ -749,12 +840,12 @@ window.__ModuleLoader__.load({
             key, type: 'button', onClick: () => setFilter(key), 'aria-pressed': filter === key,
             style: choiceStyle(filter === key),
           }, t('filter.' + key), key === 'connected' ? ' · ' + connections :
-            key !== 'all' && data ? ' ' + counts[key] : null)),
+            key !== 'all' && countData ? ' ' + counts[key] : null)),
           !host && showHost ? h('span', { style: noteStyle }, t('scope.projectOnly')) : null,
           scopeAll ? h('span', { style: noteStyle }, t('summary.bySession')) : null,
         ),
         filter === 'loaded' ? h('div', { style: noteStyle }, t('hint.loaded')) : null,
-        error ? h('div', { role: 'status', style: { ...noteStyle, color: C.err } }, t(error), data ? ' ' + t('stale') : null) : null,
+        error ? h('div', { role: 'status', style: { ...noteStyle, color: C.err } }, readWarning(error, data, t, countData)) : null,
         showHost && host?.error ? h('div', { role: 'status', style: { ...noteStyle, color: C.warn } }, t('scope.dshError')) : null,
         h('div', { style: { overflowY: 'auto', minHeight: 0, paddingRight: 3, flex: 1 } },
           connected.length ? h(HostServers, { servers: connected, total: host.servers.length, t }) : null,
@@ -765,19 +856,21 @@ window.__ModuleLoader__.load({
                 scopeAll ? (i + 1) + '. ' + (session.cwd || t('scope.project')) : t('scope.project')),
               scopeAll && session.sessionId === propsSessionId ? h(Badge, { text: t('scope.current'), color: C.brand }) : null,
               session.preview ? h(Badge, { text: t('summary.preview') }) : null,
+              session.summary?.staleCatalogs ? h(Badge, { text: warningCount(session, 'staleCatalogs', t), color: C.warn }) : null,
               h('span', { style: { fontSize: 11.5, color: C.muted } },
                 summaryLabel(session, t)),
             ),
             session.preview ? h('div', { style: noteStyle }, t('preview')) : null,
             session.configError && error !== 'configError'
               ? h('div', { role: 'status', style: { ...noteStyle, color: C.warn } }, t('configError')) : null,
+            session.summary?.nameConflicts ? h(NameConflicts, { session, t }) : null,
             matches.map(({ server, tools, defaultOpen, detailsOnly }) => h(ServerCard, {
               // Explicit view changes reset an old disclosure; polling does not.
               key: JSON.stringify([server.serverName, server.sourceFile, filter, needle]),
               server, tools, preview: session.preview, t, defaultOpen, detailsOnly,
             })),
           )),
-          !busy && !error && empty ? h('div', { style: { ...wrapStyle, ...noteStyle, padding: '12px 0' } },
+          empty ? h('div', { style: { ...wrapStyle, ...noteStyle, padding: '12px 0' } },
             h('span', { role: 'status' }, t(empty)),
             filtered ? h('button', { type: 'button', style: btnStyle(C),
               onClick: () => { setFilter('all'); setSearch(''); } }, t('filter.reset')) : null,
@@ -962,7 +1055,7 @@ window.__ModuleLoader__.load({
       const counts = summarize(data, host);
       const values = connectionValues(counts, host, error);
       const preview = data?.sessions[0]?.preview;
-      const warning = error || (data?.sessions.some(s => s.configError) && 'configError');
+      const warning = projectWarning(data, error, t);
       const scopes = [];
       if (host) scopes.push({
         Icon: ServerIcon, label: t('scope.dsh'), value: values.dsh, servers: host.servers,
@@ -980,7 +1073,7 @@ window.__ModuleLoader__.load({
       scopes.push({
         Icon: FolderIcon, label: t('summary.projectConnected'), value: values.project, detail: info.join(' · '),
         color: warning || counts.abnormal ? C.warn : counts.project ? C.ok : counts.sleeping ? C.brand : C.idle,
-        warning: warning && t(warning) + (data && error ? ' ' + t('stale') : ''),
+        warning,
       });
       const description = [t('section.title'), ...scopes.flatMap(s => [s.label + ' ' + s.value, s.detail, s.warning]),
         t('button.details')].filter(Boolean).join(' · ');
