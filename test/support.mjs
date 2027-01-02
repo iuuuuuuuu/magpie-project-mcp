@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createServer } from 'node:http';
+import { runInNewContext } from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { apply } from '../index.js';
@@ -103,6 +104,30 @@ export function mount(t, dirs, options = {}, extraServices = {}) {
   t.after(() => { for (const cleanup of cleanups.reverse()) cleanup(); });
   const join = (id, cwd) => events['agent/created']({ agent: session(id, cwd, effect) });
   return { status, server, wait, dispose, agents, warnings, scans: () => scans, released, join, services, events };
+}
+
+// Execute the distributed fetch function against the real registered route.
+export function statusClient(app) {
+  const script = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+  const api = script.match(/const API = [^;]+;/)?.[0];
+  const start = script.indexOf('async function fetchStatus(');
+  const end = script.indexOf('function createStatusPoller(', start);
+  assert.ok(api && start > 0 && end > start);
+  const client = { requests: [], legacy: false };
+  const fetchStatus = runInNewContext([api, script.slice(start, end), 'fetchStatus'].join('\n'), {
+    async fetch(input) {
+      const url = new URL(input, 'http://127.0.0.1');
+      assert.equal(url.pathname, '/magpie-project-mcp/api/status');
+      const query = Object.fromEntries(url.searchParams);
+      if (client.legacy) url.searchParams.delete('compact'); // Older hosts ignore this option.
+      const body = await app.status(url.search);
+      client.requests.push([query, body.catalogs?.length ?? 0]);
+      return Response.json(body);
+    },
+  });
+  client.read = async (id = '', retry = false, summary = false) =>
+    structuredClone(await fetchStatus(id, undefined, retry, summary));
+  return client;
 }
 
 export async function httpRouter(t, { route = '/mcp', names = ['increment'], expire = false, list, call } = {}) {

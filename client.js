@@ -212,10 +212,31 @@ window.__ModuleLoader__.load({
 
     async function fetchStatus(sessionId, signal, retryFailed, summaryOnly) {
       let url = sessionId ? API + '?sessionId=' + encodeURIComponent(sessionId) : API;
+      if (!sessionId && !summaryOnly) url += '?compact=1';
       if (retryFailed) url += (url.includes('?') ? '&' : '?') + 'retryFailed=1';
       if (summaryOnly) url += (url.includes('?') ? '&' : '?') + 'summary=1';
       const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin', signal });
-      return response.ok ? response.json() : null;
+      const data = response.ok ? await response.json() : null;
+      if (!Array.isArray(data?.catalogs)) return data;
+      // Expand only the shared pools. Old hosts, summaries and scoped views
+      // already include the usual per-session snapshot and need no conversion.
+      const { catalogs, ...full } = data;
+      for (const session of full.sessions) {
+        session.servers = session.servers.map(server => {
+          if (server.catalogIndex === undefined) return server;
+          const { catalogIndex, loadedNames, ...meta } = server;
+          const rows = catalogs[catalogIndex];
+          if (!loadedNames.length) return { ...meta, tools: rows };
+          const names = new Set(loadedNames);
+          const loaded = [], rest = [];
+          for (const row of rows) {
+            if (names.has(row.rawName)) loaded.push({ ...row, loaded: true });
+            else rest.push(row);
+          }
+          return { ...meta, tools: loaded.concat(rest) };
+        });
+      }
+      return full;
     }
 
     // Share one request and one schedule per session (empty key = all sessions).

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { config, httpRouter, mount, project, until } from './support.mjs';
+import { config, httpRouter, mount, project, statusClient, until } from './support.mjs';
 
 const publicName = 'mcp__hub__repo__list';
 const rawNames = { hub: 'repo__list', hub__repo: 'list' };
@@ -99,6 +99,9 @@ test('on-demand: conflicting selections stay session-local and a rejected choice
   await assert.rejects(a.get('mcp__hub__repo__load_tools').execute({ tools: ['extra', 'list'] }, {}), /conflict/i);
   assert.equal(a.has('mcp__hub__repo__extra'), false, 'a known conflict rejects the whole selection');
   const [conflicted, other] = (await app.status()).sessions;
+  const client = statusClient(app);
+  assert.deepEqual((await client.read()).sessions, [conflicted, other]);
+  assert.deepEqual(client.requests, [[{ compact: '1' }, 2]]);
   assert.deepEqual([await call(a), await call(b)], ['repo__list', 'list']);
   assert.deepEqual([hub.calls, repo.calls], [['repo__list'], ['list']]);
 

@@ -207,6 +207,7 @@ export function apply(ctx, rawConfig = {}) {
       connectedAt: 0,
       sleepingAt: 0,
       tools: new Map(), // raw name -> options shared by sessions with the same contract
+      displayTools: null,
       prompt: null,
       listChanged: false,
       listTimer: null,
@@ -339,6 +340,7 @@ export function apply(ctx, rawConfig = {}) {
     const changed = pool.tools !== tools;
     if (changed) {
       pool.tools = tools;
+      pool.displayTools = null;
       pool.prompt = null;
     }
     for (const state of pool.subscribers) {
@@ -1268,6 +1270,28 @@ export function apply(ctx, rawConfig = {}) {
   // Visual status panel snapshot & HTTP API
   // ---------------------------------------------------------------------------
 
+  // Immutable display rows are sorted once per published pool catalog. The
+  // registration overlay, unlike the catalog, belongs to just this session.
+  function snapshotTools(entry, catalogs) {
+    const pool = entry?.pool;
+    if (!pool?.tools.size) return { tools: [] };
+    const rows = pool.displayTools ??= Array.from(pool.tools.values(), item => ({
+      rawName: item.rawName, fullName: item.name, description: item.description.trim(), loaded: false,
+    })).sort((a, b) => a.rawName.localeCompare(b.rawName));
+    const { registrations } = entry;
+    if (catalogs && pool.subscribers.size > 1) {
+      if (!catalogs.has(pool)) catalogs.set(pool, catalogs.size);
+      return { catalogIndex: catalogs.get(pool), loadedNames: [...registrations.keys()] };
+    }
+    if (!registrations.size) return { tools: rows };
+    const loaded = [], rest = [];
+    for (const row of rows) {
+      if (registrations.has(row.rawName)) loaded.push({ ...row, loaded: true });
+      else rest.push(row);
+    }
+    return { tools: loaded.concat(rest) };
+  }
+
   function buildSnapshot(state, summaryOnly, attached) {
     const isPreview = !state.agent;
     const summary = {
@@ -1318,21 +1342,6 @@ export function apply(ctx, rawConfig = {}) {
 
       const status = invalid ? 'failed' : (pool?.status || (isPreview ? 'inactive' : 'connecting'));
       const serverError = invalid ? invalid.error : (pool && pool.status === 'failed' ? (pool.error || null) : null);
-      // Only this session's registrations count. The host may offer a global tool with the same name.
-      const tools = [];
-      if (pool) {
-        for (const [rawName, item] of pool.tools) {
-          tools.push({
-            rawName,
-            fullName: item.name,
-            description: item.description.trim(),
-            loaded: entry.registrations.has(rawName),
-          });
-        }
-      }
-      tools.sort((a, b) => (a.loaded === b.loaded ? a.rawName.localeCompare(b.rawName) : a.loaded ? -1 : 1));
-      const loadedCount = tools.filter((t) => t.loaded).length;
-
       servers.push({
         serverName: name,
         rawKey: meta.rawKey || name,
@@ -1355,9 +1364,9 @@ export function apply(ctx, rawConfig = {}) {
         inFlight: pool?.inFlight || 0,
         instructions: (pool?.instructionsRaw || '').trim().slice(0, 4000),
         loadingMode: meta.toolLoading || 'on-demand',
-        toolCount: tools.length,
-        loadedToolCount: loadedCount,
-        tools,
+        toolCount: pool?.tools.size ?? 0,
+        loadedToolCount: entry?.registrations.size ?? 0,
+        ...snapshotTools(entry, attached.catalogs),
       });
     }
 
@@ -1491,10 +1500,13 @@ export function apply(ctx, rawConfig = {}) {
             await waitForWorkspaces(selected);
           }
           // Deduplicate by pool identity within this request, without exposing pool keys.
-          const attached = { connected: new Set(), sleeping: new Set() };
+          const compact = !sid && !summaryOnly && url.searchParams.get('compact') === '1';
+          const attached = { connected: new Set(), sleeping: new Set(), catalogs: compact ? new Map() : null };
           const sessions = selected.filter(s => !s.disposed).map((s) => buildSnapshot(s, summaryOnly, attached));
           const connections = { connected: attached.connected.size, sleeping: attached.sleeping.size };
-          res.end(JSON.stringify({ ok: true, generatedAt: Date.now(), pools: pools.size, connections, sessions }));
+          const catalogs = attached.catalogs?.size
+            ? Array.from(attached.catalogs.keys(), pool => pool.displayTools) : undefined;
+          res.end(JSON.stringify({ ok: true, generatedAt: Date.now(), pools: pools.size, connections, sessions, catalogs }));
         } catch (err) {
           const code = err instanceof ProjectConfigError ? 'configError' : undefined;
           res.end(JSON.stringify({ ok: false, code, error: redactSecretText(errText(err)), sessions: [] }));
