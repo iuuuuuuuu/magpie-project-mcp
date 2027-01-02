@@ -59,7 +59,7 @@ git clone https://github.com/iuuuuuuuu/dsh-project-mcp.git
 | `searchParents` | `true` | 向上查找到最近 Git 根目录；设为 `false` 只读会话工作目录 |
 | `defaultToolLoading` | `'on-demand'` | 默认加载方式，可改为 `'eager'`（eager 服务在会话内全量注册且不休眠） |
 | `eagerServers` | `[]` | 指定某些服务器（按原始名或清洗后名字）全量常驻挂载 |
-| `watchDebounceMs` | `300` | 文件事件防抖毫秒数 |
+| `watchDebounceMs` | `300` | 文件事件防抖毫秒数；新监听在首个防抖期核对一次配置路径，防止漏掉首次写入 |
 | `rescanIntervalMs` | `10000` | 兜底轮询间隔毫秒数 |
 | `failedRetryMs` | `60000` | 快速重试用完后，兜底扫描再次尝试的最小间隔（毫秒，至少 30000） |
 | `catalogDescriptionMaxLength` | `0`（用官方默认 160） | 按需目录单条描述最大字符数 |

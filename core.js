@@ -238,13 +238,10 @@ export function buildServerInput(rawKey, entry, configDir, options, serverName) 
 
 class SourceStatError extends Error {}
 
-async function statIfPresent(file, isolate = false) {
+export async function statIfPresent(file) {
   try { return await fs.promises.stat(file); }
   catch (err) {
     if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
-    if (isolate && (err.syscall === 'stat' || Object.hasOwn(os.constants.errno, err.code))) {
-      throw new SourceStatError(file, { cause: err });
-    }
     throw err;
   }
 }
@@ -254,15 +251,27 @@ export function directoryIdentity(info) {
 }
 
 // Watch each possible parent, including the parent of a not-yet-created hidden directory.
-export async function findConfigFiles(startDir, fileNames, searchParents = true, onDirectory) {
+export async function findConfigFiles(startDir, fileNames, searchParents = true, onDirectory, samples) {
   const dirs = new Map();
   if (!startDir) return { files: [], dirs, roots: [] };
   const start = path.resolve(startDir);
+  async function check(file, isolate) {
+    try {
+      const info = await statIfPresent(file);
+      samples?.set(file, info);
+      return info;
+    } catch (err) {
+      if (isolate && (err.syscall === 'stat' || Object.hasOwn(os.constants.errno, err.code))) {
+        throw new SourceStatError(file, { cause: err });
+      }
+      throw err;
+    }
+  }
   // Without a Git boundary, never pick up configurations from unrelated ancestors.
   const roots = [start];
   if (searchParents) {
     let root = start;
-    while (!await statIfPresent(path.join(root, '.git'))) {
+    while (!await check(path.join(root, '.git'))) {
       const parent = path.dirname(root);
       if (root === parent) { roots.length = 1; break; }
       roots.push(parent);
@@ -271,7 +280,7 @@ export async function findConfigFiles(startDir, fileNames, searchParents = true,
   }
   const checked = new Map();
   function directory(dir) {
-    if (!checked.has(dir)) checked.set(dir, statIfPresent(dir, dir !== start).then((info) => {
+    if (!checked.has(dir)) checked.set(dir, check(dir, dir !== start).then((info) => {
       const identity = directoryIdentity(info);
       if (!identity) return false;
       dirs.set(dir, identity);
@@ -295,7 +304,7 @@ export async function findConfigFiles(startDir, fileNames, searchParents = true,
       try {
         if (!await directory(root)) continue;
         if (dir !== root && !await directory(dir)) continue;
-        if ((await statIfPresent(file, true))?.isFile()) return source;
+        if ((await check(file, true))?.isFile()) return source;
       } catch (err) {
         if (!(err instanceof SourceStatError)) throw err;
         // An inaccessible nearer source is not absent. Stop only this search.

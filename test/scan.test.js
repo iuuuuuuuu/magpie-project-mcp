@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { config, counter, mount, project, until, writeAgents, writeConfig } from './support.mjs';
+import { config, counter, mount, project, until, writeAgents, writeCodex, writeConfig } from './support.mjs';
 
 const manual = { watchDebounceMs: 60000, rescanIntervalMs: 60000 };
 const names = session => session.servers.map(s => s.rawKey);
@@ -11,6 +11,71 @@ const names = session => session.servers.map(s => s.rawKey);
 function writeServer(dir, name) {
   fs.writeFileSync(config(dir), JSON.stringify({ mcpServers: { [name]: counter(dir) } }));
 }
+
+function holdWatchEvents(t, ...dirs) {
+  const watch = fs.watch, watched = [];
+  t.mock.method(fs, 'watch', (root, ...args) => {
+    const watcher = watch(root, ...args);
+    if (dirs.includes(root)) {
+      // Keep native handles and error/close behavior, but control change notifications.
+      const notify = args.at(-1);
+      watcher.off('change', notify);
+      watched.push({ root, notify });
+    }
+    return watcher;
+  });
+  return watched;
+}
+
+// Run the controlled clock before starting real MCP transports with close deadlines.
+test('new watches verify unchanged files once, share work and yield to refresh, events and disposal', async t => {
+  const dirs = Array.from({ length: 4 }, () => project(t));
+  const [quiet, refreshed, changed, closed] = dirs;
+  for (const dir of dirs) fs.writeFileSync(config(dir), '{}');
+  const watched = holdWatchEvents(t, ...dirs);
+  const stat = t.mock.method(fs.promises, 'stat');
+  const read = t.mock.method(fs.promises, 'readFile');
+  const calls = (method, dir) => method.mock.calls.filter(c => c.arguments[0] === config(dir));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const app = mount(t, [...dirs, quiet], {
+    files: ['.mcp.json'], searchParents: false, watchDebounceMs: 50, rescanIntervalMs: 60000,
+  });
+  await app.status();
+  assert.equal(watched.length, 4);
+  watched.find(w => w.root === quiet).notify('rename', 'unrelated');
+  for (const dir of [refreshed, changed, closed]) writeConfig(dir, { url: 'http://[invalid' });
+  await app.status('?sessionId=1&retryFailed=1');
+  watched.find(w => w.root === changed).notify('change', '.mcp.json');
+  app.dispose(3);
+  t.mock.timers.tick(50);
+  await setImmediate();
+  await Promise.all([quiet, refreshed].map(dir => calls(stat, dir).at(-1).result));
+  await setImmediate();
+  const current = await app.status();
+  assert.deepEqual(current.sessions.map(s => s.summary.failedServers), [0, 1, 1, 0]);
+  t.mock.timers.tick(500);
+  await setImmediate();
+  await app.status();
+  assert.deepEqual(dirs.map(dir => calls(stat, dir).length), [2, 3, 2, 1]);
+  assert.deepEqual(dirs.map(dir => calls(read, dir).length), [1, 2, 2, 1]);
+});
+
+test('the startup scan also reconciles a late subscriber when a missed creation is undone', async t => {
+  const dir = project(t);
+  holdWatchEvents(t, dir);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const app = mount(t, [dir], { files: ['.mcp.json'], watchDebounceMs: 50, rescanIntervalMs: 60000 });
+  assert.equal(await app.server(), undefined);
+  writeConfig(dir, { url: 'http://[invalid' });
+  await app.join('late', dir);
+  assert.equal((await app.server('late')).status, 'failed');
+  assert.equal(fs.realpathSync(config(dir)), path.join(fs.realpathSync(dir), '.mcp.json'));
+  fs.unlinkSync(config(dir));
+  t.mock.timers.tick(50);
+  const result = await app.status();
+  assert.deepEqual(result.sessions.map(names), [[], []]);
+  assert.equal(result.pools, 0);
+});
 
 function holdConfigReads(t, ...dirs) {
   const files = dirs.map(config), reads = [];
@@ -159,4 +224,40 @@ test('an inaccessible source keeps its live tools without freezing other sources
   assert.deepEqual(restored.sessions[0].servers, []);
   assert.equal(tools.size, 0);
   assert.equal(fs.statSync(path.join(dir, 'starts')).size, 3);
+});
+
+for (const rel of ['.codex/config.toml', '.mcp.json']) {
+  test(`initial watcher gap: pick up ${rel} changes without a notification`, async (t) => {
+    const dir = project(t), source = path.join(dir, rel);
+    if (rel === '.mcp.json') fs.writeFileSync(source, '{"mcpServers":{}}');
+    const watched = holdWatchEvents(t, dir, path.dirname(source));
+    const app = mount(t, [dir, dir], { files: [rel], rescanIntervalMs: 60000, defaultToolLoading: 'eager' });
+    const initial = await app.status();
+    if (rel === '.mcp.json') writeConfig(dir, counter(dir));
+    else writeCodex(dir);
+    assert.deepEqual(initial.sessions.map(names), [[], []]);
+    assert.deepEqual(watched.map(w => w.root), [dir]);
+
+    await until(() => app.agents.every(a => a.definitions.has('mcp__example__increment')), `${rel} tools in both sessions`);
+    const current = await app.status();
+    assert.deepEqual(current.sessions.map(s => s.sourceFiles), [[source], [source]]);
+    assert.equal(current.pools, 1);
+    assert.equal(current.sessions[0].servers[0].sharedSubscribers, 2);
+    assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+  });
+}
+
+test('a late join cannot hide a missed change from the first watcher subscriber', async t => {
+  const dir = project(t);
+  holdWatchEvents(t, dir);
+  const app = mount(t, [dir], { files: ['.mcp.json'], watchDebounceMs: 300, rescanIntervalMs: 60000, defaultToolLoading: 'eager' });
+  assert.equal(await app.server(), undefined);
+  writeConfig(dir, counter(dir));
+  await app.join('late', dir);
+  assert.equal((await app.server('late')).sourceFile, config(dir));
+  await until(() => app.agents[0].definitions.has('mcp__example__increment'), 'first subscriber after late join');
+  const state = await app.status();
+  assert.deepEqual(state.sessions.map(s => s.summary.loadedTools), [1, 1]);
+  assert.equal(state.sessions[0].servers[0].sharedSubscribers, 2);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
 });

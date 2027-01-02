@@ -10,6 +10,7 @@ import {
   normalizeServerName,
   findConfigFiles,
   directoryIdentity,
+  statIfPresent,
   parseConfigText,
   isMagpieHub,
   buildServerInput,
@@ -868,6 +869,54 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  // A native watcher can miss its first events. Compare only paths sampled
+  // during discovery, once, unless a real event already scheduled a scan.
+  function watchVersion(info) {
+    if (!info) return info;
+    return directoryIdentity(info) ?? `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+  }
+
+  function scheduleWatch(dir, record) {
+    clearTimeout(record.timer);
+    const timer = record.timer = setTimeout(async () => {
+      const initial = record.initial;
+      record.initial = null;
+      if (initial) {
+        try {
+          const changed = await Promise.all(Array.from(initial, async ([file, before]) =>
+            before !== watchVersion(await checkPath(file))));
+          if (!changed.some(Boolean)) return;
+        } catch (err) {
+          safeWarn(`magpie-project-mcp: cannot verify new watch (${err.code || err.name})`);
+          return;
+        }
+      }
+      if (watchers.get(dir) === record && record.timer === timer) requestScan(record.sessions);
+    }, options.watchDebounceMs);
+    timer.unref?.();
+  }
+
+  function armNewWatches(checks, batch) {
+    let scanned;
+    for (const [file, info] of checks) {
+      const dir = path.dirname(file);
+      const record = watchers.get(dir);
+      if (!record?.initial || !watchNames.has(path.basename(file).toLowerCase())) continue;
+      const version = watchVersion(info);
+      if (record.initial.has(file) && record.initial.get(file) !== version) {
+        // A late subscriber can see a write missed by the others. Turn the
+        // pending check into a shared scan, even if the file changes back.
+        scanned ??= new Set(batch);
+        if ([...record.sessions].some(state => !scanned.has(state))) {
+          record.initial = null;
+          continue;
+        }
+      }
+      record.initial.set(file, version);
+      if (!record.timer) scheduleWatch(dir, record);
+    }
+  }
+
   function watchDirectory(state, dir, identity) {
     let record = watchers.get(dir);
     if (record && record.identity !== identity) {
@@ -878,14 +927,13 @@ export function apply(ctx, rawConfig = {}) {
     }
     if (state.watchedDirs.has(dir)) return;
     if (!record) {
-      record = { identity, sessions: new Set(), watcher: null, timer: null };
+      record = { identity, initial: new Map(), sessions: new Set(), watcher: null, timer: null };
       try {
         record.watcher = fs.watch(dir, { persistent: false }, (_event, filename) => {
           if (watchers.get(dir) !== record || disposed) return;
           if (filename && !watchNames.has(String(filename).toLowerCase())) return;
-          clearTimeout(record.timer);
-          record.timer = setTimeout(() => requestScan(record.sessions), options.watchDebounceMs);
-          record.timer.unref?.();
+          record.initial = null;
+          scheduleWatch(dir, record);
         });
         record.watcher.on('error', (err) => {
           safeWarn(`magpie-project-mcp: watch error on ${dir}: ${errText(err)}`);
@@ -936,8 +984,8 @@ export function apply(ctx, rawConfig = {}) {
     return reads.get(file);
   }
 
-  async function discover(startDir, reads = new Map(), onDirectory) {
-    const { files, dirs, roots } = await findConfigFiles(startDir, options.files, options.searchParents, onDirectory);
+  async function discover(startDir, reads = new Map(), onDirectory, checks) {
+    const { files, dirs, roots } = await findConfigFiles(startDir, options.files, options.searchParents, onDirectory, checks);
     const sources = new Map();
     const entries = await Promise.all(files.map(({ path, unreadable }) => {
       if (unreadable) {
@@ -950,17 +998,18 @@ export function apply(ctx, rawConfig = {}) {
     return { dirs, roots, sources, configError: entries.includes(null) };
   }
 
-  // Only a missing path revokes a prior source. Share each check for the round;
-  // undefined means we could not check it, null means it no longer exists.
-  function retainedStat(file, checks) {
-    if (!checks.has(file)) {
-      checks.set(file, fs.promises.stat(file).catch(err => {
-        if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
-        if (!err.code) throw err;
-        return undefined;
-      }));
-    }
-    return checks.get(file);
+  // Discovery saves observed stats. Reuse them for retained sources; cache
+  // pending checks for paths which the nearer source kept out of discovery.
+  async function checkPath(file, checks) {
+    if (checks?.has(file)) return checks.get(file);
+    const check = statIfPresent(file).catch(err => {
+      if (!err.code) throw err;
+      return undefined; // Inaccessible, not a confirmed removal.
+    });
+    checks?.set(file, check);
+    const info = await check;
+    checks?.set(file, info);
+    return info;
   }
 
   // The nearer source is still unresolved. A parseable parent can revoke an
@@ -989,12 +1038,12 @@ export function apply(ctx, rawConfig = {}) {
         const paths = result.roots.map(root => path.resolve(root, rel));
         const parent = paths.indexOf(prior.path);
         if (parent <= paths.indexOf(item.path)) continue;
-        const file = await retainedStat(prior.path, checks);
+        const file = await checkPath(prior.path, checks);
         if (file === null || (file && !file.isFile())) continue;
         if (file) prior = confirmedParent(prior, await sharedRead(prior.path, reads));
         for (const dir of [...result.roots.slice(0, parent + 1), path.dirname(prior.path)]) {
           if (dirs.has(dir)) continue;
-          const info = await retainedStat(dir, checks);
+          const info = await checkPath(dir, checks);
           const identity = info === undefined ? watchers.get(dir)?.identity : directoryIdentity(info);
           if (identity) dirs.set(dir, identity);
         }
@@ -1025,7 +1074,7 @@ export function apply(ctx, rawConfig = {}) {
         // otherwise has neither a file in the snapshot nor a guaranteed event.
         result = await discover(startDir, reads, (dir, identity) => {
           for (const state of sessions) if (current(state)) watchDirectory(state, dir, identity);
-        });
+        }, checks);
       } catch (err) {
         for (const state of sessions) if (current(state)) state.configError = true;
         safeWarn(`magpie-project-mcp: cannot scan project configuration (${err.code || err.name})`);
@@ -1059,6 +1108,7 @@ export function apply(ctx, rawConfig = {}) {
         }
       }
     }));
+    armNewWatches(checks, batch);
   }
 
   function readDesiredServers(sources) {
