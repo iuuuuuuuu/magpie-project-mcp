@@ -238,12 +238,20 @@ export function buildServerInput(rawKey, entry, configDir, options, serverName) 
 
 class SourceStatError extends Error {}
 
-export async function statIfPresent(file) {
-  try { return await fs.promises.stat(file); }
-  catch (err) {
+// All workspaces in a scan share the first stat of each path, including
+// pending lookups. Keep access errors distinct from confirmed absence (null):
+// callers decide how to handle the error; a new watcher can compare recovery.
+export async function statIfPresent(file, samples) {
+  const cached = samples?.get(file);
+  if (cached) return cached.pending;
+  const pending = fs.promises.stat(file).catch(err => {
     if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
     throw err;
-  }
+  });
+  const sample = { pending, info: undefined };
+  samples?.set(file, sample);
+  sample.info = await pending;
+  return sample.info;
 }
 
 export function directoryIdentity(info) {
@@ -257,9 +265,7 @@ export async function findConfigFiles(startDir, fileNames, searchParents = true,
   const start = path.resolve(startDir);
   async function check(file, isolate) {
     try {
-      const info = await statIfPresent(file);
-      samples?.set(file, info);
-      return info;
+      return await statIfPresent(file, samples);
     } catch (err) {
       if (isolate && (err.syscall === 'stat' || Object.hasOwn(os.constants.errno, err.code))) {
         throw new SourceStatError(file, { cause: err });

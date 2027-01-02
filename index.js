@@ -846,7 +846,7 @@ export function apply(ctx, rawConfig = {}) {
         const next = [...pendingAgents];
         pendingAgents.clear();
         try {
-          await reconcileBatch(next);
+          await reconcileBatch(next, scanTask);
         } catch (err) {
           for (const state of next) if (!state.disposed) state.configError = true;
           safeWarn(`magpie-project-mcp: scan failed (${err.code || err.name})`);
@@ -904,7 +904,7 @@ export function apply(ctx, rawConfig = {}) {
 
   function armNewWatches(checks, batch) {
     let scanned;
-    for (const [file, info] of checks) {
+    for (const [file, { info }] of checks) {
       const dir = path.dirname(file);
       const record = watchers.get(dir);
       if (!record?.initial || !watchNames.has(path.basename(file).toLowerCase())) continue;
@@ -961,7 +961,7 @@ export function apply(ctx, rawConfig = {}) {
     return (working?.get ? working.get(session) : session?.header?.cwd) ?? '';
   }
 
-  function updateDirectory(state) {
+  function updateDirectory(state, ready) {
     const dir = currentDirectory(state.agent.session);
     if (dir === state.startDir) return;
     // Never leave project A's tools callable while discovering B or a remote host.
@@ -971,6 +971,7 @@ export function apply(ctx, rawConfig = {}) {
     state.sources = new Map();
     state.configError = false;
     state.startDir = dir;
+    state.ready = ready;
   }
 
   async function readSource(file) {
@@ -1004,18 +1005,15 @@ export function apply(ctx, rawConfig = {}) {
     return { dirs, roots, sources, configError: entries.includes(null) };
   }
 
-  // Discovery saves observed stats. Reuse them for retained sources; cache
-  // pending checks for paths which the nearer source kept out of discovery.
+  // Retaining a source and verifying a new watch both distinguish access
+  // failures from absence. Only the former shares the discovery samples.
   async function checkPath(file, checks) {
-    if (checks?.has(file)) return checks.get(file);
-    const check = statIfPresent(file).catch(err => {
+    try {
+      return await statIfPresent(file, checks);
+    } catch (err) {
       if (!err.code) throw err;
-      return undefined; // Inaccessible, not a confirmed removal.
-    });
-    checks?.set(file, check);
-    const info = await check;
-    checks?.set(file, info);
-    return info;
+      return undefined;
+    }
   }
 
   // The nearer source is still unresolved. A parseable parent can revoke an
@@ -1059,21 +1057,24 @@ export function apply(ctx, rawConfig = {}) {
     return { sources, dirs };
   }
 
-  async function reconcileBatch(batch) {
+  async function reconcileBatch(batch, round) {
     const byCwd = new Map(), reads = new Map(), bySources = new Map(), checks = new Map();
     for (const state of batch) {
       if (disposed || state.disposed) continue;
       try {
-        updateDirectory(state);
-        if (!byCwd.has(state.startDir)) byCwd.set(state.startDir, []);
-        byCwd.get(state.startDir).push(state);
+        updateDirectory(state, round);
+        if (!byCwd.has(state.startDir)) byCwd.set(state.startDir, new Map());
+        byCwd.get(state.startDir).set(state, state.ready);
       } catch (err) {
         state.configError = true;
         safeWarn(`magpie-project-mcp: cannot resolve project directory (${err.code || err.name})`);
       }
     }
-    await Promise.all([...byCwd].map(async ([startDir, sessions]) => {
-      const current = state => !disposed && !state.disposed && state.startDir === startDir;
+    await Promise.all([...byCwd].map(async ([startDir, visits]) => {
+      // The first scan of a visit also identifies it. A -> B -> A may restore
+      // the path while an obsolete read of A is still in flight.
+      const current = state => !disposed && !state.disposed && visits.get(state) === state.ready;
+      const sessions = [...visits.keys()];
       let result;
       try {
         // Subscribe before checking children. A creation in the gap before watch()
@@ -1586,8 +1587,7 @@ export function apply(ctx, rawConfig = {}) {
       sessionCwdCache.delete(session.id);
       const state = states.get(session.id);
       if (!state || state.disposed) return;
-      updateDirectory(state);
-      state.ready = requestScan([state]);
+      updateDirectory(state, requestScan([state]));
     });
     ctx.on('agent/disposed', ({ agent }) => {
       const state = states.get(String(agent.id));

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { config, counter, mount, project, until, writeAgents, writeCodex, writeConfig } from './support.mjs';
+import { config, counter, httpRouter, mount, project, until, writeAgents, writeCodex, writeConfig } from './support.mjs';
 
 const manual = { watchDebounceMs: 60000, rescanIntervalMs: 60000 };
 const names = session => session.servers.map(s => s.rawKey);
@@ -173,6 +173,66 @@ test('all and selected status requests follow a workspace switch during their sc
   assert.equal(fs.statSync(path.join(b, 'starts')).size, 1);
 });
 
+test('a session status waits for the new workspace when the scanner notices a move without an event', async t => {
+  const a = project(t), b = project(t);
+  writeServer(b, 'updated');
+  const io = holdConfigReads(t, b);
+  let cwd = a;
+  const app = mount(t, [a], manual, { workingDirectory: { get: () => cwd } });
+  const requests = [];
+  try {
+    assert.equal(await app.server(), undefined);
+    cwd = b;
+    requests.push(app.status('?sessionId=0&retryFailed=1'));
+    await io.wait(0);
+    requests.push(app.status('?sessionId=0'), app.status('?sessionId=0&summary=1'));
+    const early = await Promise.race([...requests, setImmediate()]);
+    assert.equal(early, undefined, 'a status escaped before reading the new project');
+  } finally {
+    await io.finish(requests);
+  }
+  const [refreshed, detail, summary] = await Promise.all(requests);
+  for (const reply of [refreshed, detail]) {
+    const [session] = reply.sessions;
+    assert.equal(session.cwd, b);
+    assert.deepEqual(names(session), ['updated']);
+  }
+  assert.equal(summary.sessions[0].summary.totalServers, 1);
+  assert.equal((await app.wait('connected')).sourceFile, config(b));
+  assert.deepEqual(io.reads, [config(b)]);
+});
+
+test('returning to the same path never mounts results from a previous workspace visit', async t => {
+  const a = project(t), b = project(t);
+  const router = await httpRouter(t);
+  writeConfig(a, { url: router.url });
+  const io = holdConfigReads(t, a, a);
+  let cwd = a;
+  const app = mount(t, [a], manual, { workingDirectory: { get: () => cwd } });
+  function move(dir) {
+    cwd = dir;
+    app.events['session/event']({ id: '0' }, { type: 'workspace-root/change' });
+  }
+  const status = app.status();
+  try {
+    await io.wait(0);
+    move(b);
+    writeConfig(a, { disabled: true });
+    move(a);
+    io.resume(0);
+    await io.wait(1);
+    assert.deepEqual([...app.agents[0].definitions.keys()], []);
+  } finally {
+    await io.finish([status]);
+  }
+  const result = await status;
+  assert.equal(result.sessions[0].cwd, a);
+  assert.deepEqual(result.sessions[0].servers, []);
+  assert.equal(result.pools, 0);
+  assert.equal(router.starts, 0);
+  assert.deepEqual(io.reads, [config(a), config(a)]);
+});
+
 test('an inaccessible source keeps its live tools without freezing other sources or cold previews', async (t) => {
   const dir = project(t);
   const source = writeAgents(dir);
@@ -259,5 +319,58 @@ test('a late join cannot hide a missed change from the first watcher subscriber'
   const state = await app.status();
   assert.deepEqual(state.sessions.map(s => s.summary.loadedTools), [1, 1]);
   assert.equal(state.sessions[0].servers[0].sharedSubscribers, 2);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+});
+
+test('a shared parent created between two workspaces in the same scan reaches both', async t => {
+  const dir = project(t);
+  const child = path.join(dir, 'sub');
+  fs.mkdirSync(child);
+  holdWatchEvents(t, dir, child);
+  const { stat } = fs.promises, first = Promise.withResolvers();
+  let samples = 0;
+  t.mock.method(fs.promises, 'stat', async (file, ...args) => {
+    if (file === config(child)) await first.promise;
+    if (file !== config(dir) || ++samples > 1) return stat(file, ...args);
+    // The first lookup already saw an absent file; the child reaches it later.
+    try { return await stat(file, ...args); } catch (err) {
+      assert.equal(err.code, 'ENOENT');
+      writeConfig(dir, counter(dir));
+      throw err;
+    } finally { first.resolve(); }
+  });
+  const app = mount(t, [dir, child], {
+    files: ['.mcp.json'], rescanIntervalMs: 60000, defaultToolLoading: 'eager',
+  });
+  const initial = await app.status();
+  assert.equal(samples, 1);
+  assert.equal(initial.sessions[0].summary.totalServers, 0);
+  await until(() => app.agents.every(a => a.definitions.has('mcp__example__increment')), 'both workspaces after parent creation');
+  const { sessions, pools } = await app.status();
+  assert.deepEqual(sessions.map(s => s.sourceFiles), [[config(dir)], [config(dir)]]);
+  assert.equal(pools, 1);
+  assert.equal(sessions[0].servers[0].sharedSubscribers, 2);
+  assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
+});
+
+test('a new watch rechecks an initially inaccessible config without waiting for a periodic scan', async t => {
+  const dir = project(t);
+  writeConfig(dir, counter(dir));
+  holdWatchEvents(t, dir);
+  const { stat } = fs.promises;
+  let denied = true;
+  t.mock.method(fs.promises, 'stat', async (file, ...args) => {
+    if (denied && file === config(dir)) throw Object.assign(new Error(), { code: 'EACCES' });
+    return stat(file, ...args);
+  });
+  const app = mount(t, [dir], {
+    files: ['.mcp.json'], searchParents: false, rescanIntervalMs: 60000, defaultToolLoading: 'eager',
+  });
+  const initial = await app.status();
+  assert.equal(initial.sessions[0].configError, true);
+  assert.equal(initial.pools, 0);
+  denied = false;
+  await until(() => app.agents[0].definitions.has('mcp__example__increment'), 'first successful access');
+  assert.equal((await app.status()).sessions[0].configError, undefined);
   assert.equal(fs.statSync(path.join(dir, 'starts')).size, 1);
 });
