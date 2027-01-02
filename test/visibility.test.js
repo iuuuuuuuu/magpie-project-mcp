@@ -13,12 +13,12 @@ assert.ok(dictStart > 0 && dictEnd > dictStart);
 assert.ok(start > 0 && end > start);
 const {
   zh, en, summarize, connectionValues, connectionLabels, summaryMaxHeight, placeSummary,
-  sessionLabels, sameSessionLabels,
+  sessionLabels, sameSessionLabels, serverErrorText,
   matchingServers, groupSources, selectView, hasFullName, warningCount, projectWarning, readWarning, toolStatusFor,
 } = runInNewContext(
   script.slice(dictStart, dictEnd) + script.slice(start, end) +
   '({ zh, en, summarize, connectionValues, connectionLabels, summaryMaxHeight, placeSummary, ' +
-  'sessionLabels, sameSessionLabels, ' +
+  'sessionLabels, sameSessionLabels, serverErrorText, ' +
   'matchingServers, groupSources, selectView, hasFullName, warningCount, projectWarning, readWarning, toolStatusFor })',
 );
 
@@ -266,6 +266,21 @@ test('only a distinct public name enables the full-name disclosure in the visibl
   assert.equal(zh['tool.hideFullNames'], '隐藏完整工具名');
   assert.equal(en['tool.showFullNames'], 'Show full tool names');
   assert.equal(en['tool.hideFullNames'], 'Hide full tool names');
+});
+
+test('only known configuration errors use the panel language, independent of the original text', () => {
+  const error = 'Expected a command or an HTTP URL.';
+  for (const [errorCode, chinese, english] of [
+    ['hostEnvironment', /宿主环境.*凭据/, /credentials.*environment/],
+    ['missingTarget', /命令.*HTTP 地址/, /command.*HTTP URL/],
+    ['invalidConfig', /配置无效/, /Invalid configuration/],
+  ]) {
+    assert.match(serverErrorText({ error, errorCode }, k => zh[k]), chinese);
+    assert.match(serverErrorText({ error, errorCode }, k => en[k]), english);
+  }
+  for (const errorCode of [undefined, 'futureCode']) {
+    assert.equal(serverErrorText({ error, errorCode }, () => assert.fail()), error);
+  }
 });
 
 test('a configuration warning stays visible without counting as a filtered result or an empty project', () => {

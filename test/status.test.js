@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { config, holdConfigReads, httpRouter, mount, project, statusClient, writeConfig } from './support.mjs';
+import { config, holdConfigReads, httpRouter, mount, project, statusClient, writeConfig, writeServers } from './support.mjs';
 
 async function source(t, label, count = 48) {
   const dir = project(t);
@@ -17,6 +17,30 @@ async function source(t, label, count = 48) {
   }));
   return { dir, router, rows };
 }
+
+test('configuration failures keep their original messages and identify only local causes for translation', async t => {
+  const dir = project(t);
+  writeServers(dir, {
+    env: { url: 'http://127.0.0.1:1/mcp/private-marker', env_vars: ['EXAMPLE_VAR'] },
+    missing: {},
+    invalid: { url: 'http://[invalid' },
+  });
+  const app = mount(t, [dir]);
+  const client = statusClient(app);
+  for (const id of ['0', 'preview', '']) {
+    const data = await client.read(id);
+    assert.equal(data.pools, 0);
+    assert.doesNotMatch(JSON.stringify(data), /private-marker|EXAMPLE_VAR/);
+    const [session] = data.sessions;
+    assert.equal(!!session.preview, id === 'preview');
+    assert.equal(session.summary.failedServers, 3);
+    assert.deepEqual(session.servers.map(s => [s.serverName, s.status, s.errorCode, s.error]), [
+      ['env', 'failed', 'hostEnvironment', 'Project MCP cannot import credentials or variables from the host environment.'],
+      ['invalid', 'failed', 'invalidConfig', 'Invalid project MCP server configuration.'],
+      ['missing', 'failed', 'missingTarget', 'Expected a command or an HTTP URL.'],
+    ]);
+  }
+});
 
 test('compact all-session status shares a catalog, not per-session registrations', async t => {
   const shared = await source(t, 'shared');
@@ -38,6 +62,7 @@ test('compact all-session status shares a catalog, not per-session registrations
   const loadedFirst = [{ ...last, loaded: true }, ...shared.rows.slice(0, -1)];
   for (const [i, session] of full.sessions.entries()) {
     const [server] = session.servers;
+    assert.ok(!('errorCode' in server));
     assert.equal(session.sessionId, String(i));
     assert.equal(session.summary.totalTools, 48);
     assert.equal(session.summary.loadedTools, i === 0 ? 1 : 0);

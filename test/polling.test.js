@@ -253,6 +253,12 @@ test('details publish when the same server gains or loses the Magpie hub marker'
   return checkSnapshotChange(t, 'a', 3000, snapshot(server), snapshot({ ...server, magpieHub: true }));
 });
 
+test('details publish when a local configuration code appears or disappears on the same error', t => {
+  const server = { serverName: 'router', status: 'failed', error: 'Expected a command or an HTTP URL.' };
+  const frame = value => ({ sessions: [{ sessionId: 'a', servers: [value] }] });
+  return checkSnapshotChange(t, 'a', 3000, frame(server), frame({ ...server, errorCode: 'missingTarget' }));
+});
+
 test('summary publishes a catalog warning and its recovery without changing connection counts', t => {
   const summary = { connectedServers: 1 };
   const frame = summary => ({ sessions: [{ sessionId: 'a', summary }] });

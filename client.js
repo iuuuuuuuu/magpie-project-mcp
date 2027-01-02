@@ -26,6 +26,9 @@ window.__ModuleLoader__.load({
       'empty.session': '当前会话未挂载项目 MCP 服务。',
       'empty.filter': '没有匹配的服务或工具。',
       'configError': '项目 MCP 配置有误，列表可能保留上次成功加载的服务。请修正配置后刷新。',
+      'serverError.hostEnvironment': '项目 MCP 不能从宿主环境读取凭据或变量。',
+      'serverError.missingTarget': '请指定启动命令或 HTTP 地址。',
+      'serverError.invalidConfig': '此项目 MCP 服务的配置无效。',
       'loading': '正在读取 MCP 状态…',
       'loadTimeout': '读取 MCP 状态超时，请刷新重试。',
       'loadUnavailable': '暂时无法读取 MCP 状态，请稍后重试。',
@@ -111,6 +114,9 @@ window.__ModuleLoader__.load({
       'empty.session': 'This session has no project MCP servers.',
       'empty.filter': 'No matching servers or tools.',
       'configError': 'Invalid project MCP configuration. The list may include previously loaded servers. Fix the configuration and refresh.',
+      'serverError.hostEnvironment': 'Project MCP cannot import credentials or variables from the host environment.',
+      'serverError.missingTarget': 'Specify a command or an HTTP URL.',
+      'serverError.invalidConfig': 'Invalid configuration for this project MCP server.',
       'loading': 'Loading MCP status…',
       'loadTimeout': 'MCP status timed out. Refresh to try again.',
       'loadUnavailable': 'MCP status is unavailable. Try again shortly.',
@@ -253,7 +259,7 @@ window.__ModuleLoader__.load({
         'totalTools', 'loadedTools', 'sleepingLoadedTools', 'staleCatalogs', 'nameConflicts',
       ];
       const serverKeys = [
-        'serverName', 'rawKey', 'target', 'sourceFile', 'transport', 'status', 'error',
+        'serverName', 'rawKey', 'target', 'sourceFile', 'transport', 'status', 'error', 'errorCode',
         'instructions', 'magpieHub', 'loadingMode', 'toolCount', 'loadedToolCount', 'catalogStale',
       ];
       function sameList(a, b, equal, pairs) {
@@ -739,6 +745,12 @@ window.__ModuleLoader__.load({
       return note ? t(error) + ' ' + t(note) : t(error);
     }
 
+    // Never infer a configuration failure from a remote server’s message.
+    function serverErrorText({ errorCode, error }, t) {
+      const key = 'serverError.' + errorCode;
+      return Object.hasOwn(en, key) ? t(key) : error;
+    }
+
     function toolStatusFor(server) {
       const names = server.nameConflicts && new Set(server.nameConflicts);
       const loaderBlocked = server.loadingMode !== 'eager' && names?.has('mcp__' + server.serverName + '__load_tools');
@@ -819,7 +831,7 @@ window.__ModuleLoader__.load({
           retained.length > 4 ? h('button', { type: 'button', onClick: () => setOpen(true),
             title: t('expand'), style: choiceStyle(false) }, '+' + (retained.length - 4)) : null,
         ) : null,
-        server.error ? h('div', { style: { ...errorStyle, whiteSpace: 'pre-wrap' } }, server.error) : null,
+        server.error ? h('div', { style: { ...errorStyle, whiteSpace: 'pre-wrap' } }, serverErrorText(server, t)) : null,
         server.catalogStale ? h('div', { role: 'status', style: warningStyle }, t('catalogStale')) : null,
         retry ? h('div', { style: warningStyle }, t(retry)) : null,
         sources ? h('div', { style: { marginTop: 8 } },

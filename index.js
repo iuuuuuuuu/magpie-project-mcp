@@ -1247,13 +1247,16 @@ export function apply(ctx, rawConfig = {}) {
         const meta = { rawKey, sourceFile: item.path, target: summarizeTarget(entry) };
         try {
           if (entry?.bearer_token_env_var || entry?.env_http_headers || entry?.env_vars) {
-            invalid.set(serverName, { meta, error: 'Project MCP cannot import credentials or variables from the host environment.' });
+            invalid.set(serverName, {
+              meta, errorCode: 'hostEnvironment',
+              error: 'Project MCP cannot import credentials or variables from the host environment.',
+            });
             continue;
           }
           const magpieHub = isMagpieHub(entry);
           const candidate = buildServerInput(rawKey, entry, item.dir, options, serverName);
           if (!candidate) {
-            invalid.set(serverName, { meta, error: 'Expected a command or an HTTP URL.' });
+            invalid.set(serverName, { meta, errorCode: 'missingTarget', error: 'Expected a command or an HTTP URL.' });
             continue;
           }
           if (candidate.transport === 'streamable-http' && !['http:', 'https:'].includes(new URL(candidate.url).protocol)) {
@@ -1266,7 +1269,7 @@ export function apply(ctx, rawConfig = {}) {
           desired.set(serverName, { resolved: candidate, key, meta });
         } catch {
           // Invalid field values and URL parser errors can contain credentials.
-          invalid.set(serverName, { meta, error: 'Invalid project MCP server configuration.' });
+          invalid.set(serverName, { meta, errorCode: 'invalidConfig', error: 'Invalid project MCP server configuration.' });
         }
       }
     }
@@ -1487,6 +1490,7 @@ export function apply(ctx, rawConfig = {}) {
         transport: meta.transport || (String(meta.target || '').startsWith('http') ? 'streamable-http' : 'stdio'),
         status: status || 'connecting',
         error: serverError,
+        errorCode: invalid?.errorCode,
         catalogStale: pool?.catalogStale || undefined,
         nameConflicts: conflicts ? [...conflicts.keys()].sort() : undefined,
         attempt: pool?.attempt || 0,
