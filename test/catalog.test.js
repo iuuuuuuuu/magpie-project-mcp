@@ -96,12 +96,18 @@ test('a process closing mid-refresh leaves a stale catalog until the next comple
   const { app, events, registries } = setup(t, 'eager', 'exit-during-refresh');
   await app.wait('connected');
   const registered = registries.map(tools => tools.get(steady));
+  assert.ok(registered.every(Boolean));
   const offline = await app.status('?retryFailed=1');
   const summaries = await app.status('?summary=1');
   const recovered = await app.wait('connected');
   assert.deepEqual(events(), ['start', 'list', 'list', 'start', 'list']);
   assert.equal(recovered.catalogStale ?? false, false);
-  assert.equal((await app.status('?summary=1')).sessions.some(s => s.summary.staleCatalogs), false);
+  const restored = await app.status('?summary=1');
+  for (const snapshot of [offline, summaries, restored]) {
+    assert.equal(snapshot.ok, true);
+    assert.deepEqual(snapshot.sessions.map(s => s.sessionId), ['0', '1']);
+  }
+  assert.equal(restored.sessions.some(s => s.summary.staleCatalogs), false);
   for (const [i, session] of offline.sessions.entries()) {
     const [server] = session.servers;
     assert.equal(server.status, 'reconnecting');

@@ -163,8 +163,11 @@ test('a retained hidden source follows a replaced parent directory, then release
   const app = mount(t, [child, child], { files: ['.agents/mcp_config.json'], rescanIntervalMs: 60000 });
   await app.wait('connected');
   fs.writeFileSync(path.join(child, '.agents', 'mcp_config.json'), '{');
-  await until(async () => (await app.status()).sessions.every(s => s.configError && s.sourceFiles[0] === file),
-    'both sessions to keep their parent source');
+  await until(async () => {
+    const { sessions } = await app.status();
+    assert.equal(sessions.length, 2);
+    return sessions.every(s => s.configError && s.sourceFiles[0] === file);
+  }, 'both sessions to keep their parent source');
   assert.equal(watched().length, 1);
   const closeOld = t.mock.method(watched()[0].result, 'close');
   assert.equal(fs.realpathSync(parent), path.join(fs.realpathSync(dir), '.agents'));

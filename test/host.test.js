@@ -214,6 +214,7 @@ test('manual refresh re-lists a connected router once without replaying a tool o
   const before = await app.status();
   assert.equal(before.sessions[0].summary.loadedTools, 1);
   const next = await app.status('?retryFailed=1');
+  assert.equal(next.sessions.length, 2);
   for (const session of next.sessions) {
     assert.deepEqual(session.servers[0].tools.map(t => t.rawName), ['replacement']);
     assert.equal(session.summary.loadedTools, 0);
@@ -260,12 +261,17 @@ test('32 sessions share file reads and one directory watcher, including a rewrit
   const read = t.mock.method(fs.promises, 'readFile');
   const app = mount(t, Array(32).fill(dir));
   const reads = () => read.mock.calls.filter(({ arguments: [name] }) => name === config(dir)).length;
-  await until(async () => (await app.status()).sessions.every(s => s.summary.failedServers === 1), 'batch');
+  const allSessions = async check => {
+    const { sessions } = await app.status();
+    assert.equal(sessions.length, 32);
+    return sessions.every(check);
+  };
+  await until(() => allSessions(s => s.summary.failedServers === 1), 'batch');
   assert.equal(reads(), 1);
   assert.equal(watch.mock.callCount(), 1);
   const close = t.mock.method(watch.mock.calls[0].result, 'close');
   fs.writeFileSync(config(dir), '{}');
-  await until(async () => (await app.status()).sessions.every(s => s.summary.totalServers === 0), 'rewrite');
+  await until(() => allSessions(s => s.summary.totalServers === 0), 'rewrite');
   assert.equal(reads(), 2);
   for (let i = 0; i < 31; i++) app.dispose(i);
   assert.equal(close.mock.callCount(), 0);
