@@ -172,6 +172,10 @@ function toStringRecord(obj) {
   return out;
 }
 
+function isDisabled(entry) {
+  return entry.disabled === true || entry.enabled === false;
+}
+
 /**
  * Extract the server table from parsed JSON. Accepts { mcpServers: {...} },
  * { servers: {...} }, or a bare map of { name: entry }.
@@ -180,13 +184,11 @@ export function extractServerTable(doc) {
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error('Invalid MCP configuration');
   if (Object.hasOwn(doc, 'mcpServers')) return doc.mcpServers;
   if (Object.hasOwn(doc, 'servers')) return doc.servers;
-  const out = {};
-  for (const [k, v] of Object.entries(doc)) {
-    if (v && typeof v === 'object' && !Array.isArray(v) && (v.command || v.url || v.serverUrl || v.httpUrl || v.type)) {
-      out[k] = v;
-    }
-  }
-  return out;
+  // Keep disable-only declarations and treat every service name as a data key.
+  return Object.fromEntries(Object.entries(doc).filter(([, v]) =>
+    v && typeof v === 'object' && !Array.isArray(v) &&
+    (v.command || v.url || v.serverUrl || v.httpUrl || v.type || isDisabled(v)),
+  ));
 }
 
 /**
@@ -195,7 +197,7 @@ export function extractServerTable(doc) {
  */
 export function buildServerInput(rawKey, entry, configDir, options, serverName) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-  if (entry.disabled === true || entry.enabled === false) return null;
+  if (isDisabled(entry)) return null;
 
   const loading = options.eagerServers.includes(rawKey) || options.eagerServers.includes(serverName)
     ? 'eager'
@@ -234,10 +236,15 @@ export function buildServerInput(rawKey, entry, configDir, options, serverName) 
   };
 }
 
-async function statIfPresent(file) {
+class SourceStatError extends Error {}
+
+async function statIfPresent(file, isolate = false) {
   try { return await fs.promises.stat(file); }
   catch (err) {
     if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
+    if (isolate && (err.syscall === 'stat' || Object.hasOwn(os.constants.errno, err.code))) {
+      throw new SourceStatError(file, { cause: err });
+    }
     throw err;
   }
 }
@@ -245,7 +252,7 @@ async function statIfPresent(file) {
 // Watch each possible parent, including the parent of a not-yet-created hidden directory.
 export async function findConfigFiles(startDir, fileNames, searchParents = true, onDirectory) {
   const dirs = new Map();
-  if (!startDir) return { files: [], dirs };
+  if (!startDir) return { files: [], dirs, roots: [] };
   const start = path.resolve(startDir);
   // Without a Git boundary, never pick up configurations from unrelated ancestors.
   const roots = [start];
@@ -260,7 +267,7 @@ export async function findConfigFiles(startDir, fileNames, searchParents = true,
   }
   const checked = new Map();
   function directory(dir) {
-    if (!checked.has(dir)) checked.set(dir, statIfPresent(dir).then((info) => {
+    if (!checked.has(dir)) checked.set(dir, statIfPresent(dir, dir !== start).then((info) => {
       if (!info?.isDirectory()) return false;
       const identity = `${info.dev}:${info.ino}`;
       dirs.set(dir, identity);
@@ -269,7 +276,7 @@ export async function findConfigFiles(startDir, fileNames, searchParents = true,
     }));
     return checked.get(dir);
   }
-  if (!await directory(start)) return { files: [], dirs };
+  if (!await directory(start)) return { files: [], dirs, roots };
   const files = await Promise.all(fileNames.map(async (rel) => {
     const normalized = path.normalize(rel).split(path.sep).join('/');
     const nested = normalized === '.agents/mcp_config.json' || normalized === '.codex/config.toml';
@@ -277,14 +284,19 @@ export async function findConfigFiles(startDir, fileNames, searchParents = true,
       if (nested && root === os.homedir()) continue; // User-wide settings are not project settings.
       const file = path.resolve(root, rel);
       const dir = path.dirname(file);
-      if (!await directory(root)) continue;
-      if (dir !== root && !await directory(dir)) continue;
-      if ((await statIfPresent(file))?.isFile()) {
-        return { rel, path: file, dir: nested ? root : dir };
+      const source = { rel, path: file, dir: nested ? root : dir };
+      try {
+        if (!await directory(root)) continue;
+        if (dir !== root && !await directory(dir)) continue;
+        if ((await statIfPresent(file, true))?.isFile()) return source;
+      } catch (err) {
+        if (!(err instanceof SourceStatError)) throw err;
+        // An inaccessible nearer source is not absent. Stop only this search.
+        return { ...source, unreadable: true };
       }
     }
   }));
-  return { files: files.filter(Boolean), dirs };
+  return { files: files.filter(Boolean), dirs, roots };
 }
 
 // Only Codex's MCP table is executable; unrelated sections can also contain commands or URLs.

@@ -8,7 +8,7 @@ Magpie 会把项目服务写到 Agents JSON 或 Codex TOML，开启路由时可�
 
 ## Decision
 
-默认依次读取 `.mcp.json`、`.agents/mcp_config.json`、`.codex/config.toml`，非空 `files` 替换默认列表。每种路径在当前本地目录到最近 Git 根之间取最近一份；无 Git 边界时只取当前目录，跳过用户主目录的两类全局设置。同名服务以第一份定义为准，停用也会遮住低优先级副本，避免重复启动或反向启用。相对启动路径从项目而非隐藏目录解析。
+默认依次读取 `.mcp.json`、`.agents/mcp_config.json`、`.codex/config.toml`，非空 `files` 替换默认列表。每种路径在当前本地目录到最近 Git 根之间取最近一份；无 Git 边界时只取当前目录，跳过用户主目录的两类全局设置。同名服务以第一份定义为准，即使裸映射只有 `disabled: true` 或 `enabled: false`，也要先按名称遮住低优先级副本，避免重复启动或反向启用。相对启动路径从项目而非隐藏目录解析。
 
 用随包提供的 `smol-toml` 1.9.1 解析标准 TOML，只映射 `mcp_servers`。其他段出现命令或地址不代表 MCP 服务。只支持配置内直接给出的环境和请求头；需要按名导入宿主环境的条目单独报错，不从宿主提取凭据。配置解析异常不回显原文，HTTP 摘要隐藏 `/mcp/` 后的路径，本地 `magpie mcp hub` 摘要省略标识。按原条目的传输类型、命令参数或路由路径识别入口，向[工具来源分组](2027-01-02-mcp-connection-visibility.md)提供标记，不按服务别名推测。
 

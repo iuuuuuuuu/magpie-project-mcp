@@ -122,7 +122,8 @@ export function apply(ctx, rawConfig = {}) {
   const watchers = new Map(); // directory -> one watcher with all interested sessions
   const watchNames = new Set(options.files.flatMap((file) => file.toLowerCase().split(/[\\/]/)));
   const pendingAgents = new Set();
-  let scanTask = null;
+  let scanTask = Promise.resolve();
+  let scanQueued = false;
   let disposed = false;
 
   const safeWarn = (msg) => { try { ctx.logger.warn(msg); } catch {} };
@@ -660,21 +661,23 @@ export function apply(ctx, rawConfig = {}) {
       .catch((err) => safeWarn(`magpie-project-mcp: retire pool error: ${errText(err)}`));
   }
 
-  // Merge callers in the same turn. A change during async I/O queues another pass,
-  // never an overlapping attach based on an older snapshot.
+  // Coalesce one pending round behind the current one. Callers wait for the
+  // round they joined, not for a busy watcher queue to become completely empty.
   function requestScan(batch) {
     if (disposed) return;
     for (const state of batch) if (!state.disposed) pendingAgents.add(state);
-    if (!scanTask && pendingAgents.size) {
-      scanTask = Promise.resolve().then(async () => {
+    if (!scanQueued && pendingAgents.size) {
+      scanQueued = true;
+      scanTask = scanTask.then(async () => {
+        scanQueued = false;
+        if (disposed) return;
+        const next = [...pendingAgents];
+        pendingAgents.clear();
         try {
-          while (pendingAgents.size && !disposed) {
-            const next = [...pendingAgents];
-            pendingAgents.clear();
-            await reconcileBatch(next);
-          }
-        } finally {
-          scanTask = null;
+          await reconcileBatch(next);
+        } catch (err) {
+          for (const state of next) if (!state.disposed) state.configError = true;
+          safeWarn(`magpie-project-mcp: scan failed (${err.code || err.name})`);
         }
       });
     }
@@ -764,18 +767,45 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   async function discover(startDir, reads = new Map(), onDirectory) {
-    const { files, dirs } = await findConfigFiles(startDir, options.files, options.searchParents, onDirectory);
+    const { files, dirs, roots } = await findConfigFiles(startDir, options.files, options.searchParents, onDirectory);
     const sources = new Map();
-    const entries = await Promise.all(files.map(({ path }) => {
+    const entries = await Promise.all(files.map(({ path, unreadable }) => {
+      if (unreadable) {
+        safeWarn(`magpie-project-mcp: cannot access configuration ${path}`);
+        return null;
+      }
       if (!reads.has(path)) reads.set(path, readSource(path));
       return reads.get(path);
     }));
     files.forEach((file, i) => sources.set(file.rel, { ...file, entries: entries[i] }));
-    return { dirs, sources, configError: entries.includes(null) };
+    return { dirs, roots, sources, configError: entries.includes(null) };
+  }
+
+  // A new, incomplete child file may temporarily shadow a healthy parent. Never
+  // resurrect a deleted child, a removed parent, or a source outside the Git boundary.
+  async function retainSources(result, previous, checks) {
+    const sources = new Map(result.sources);
+    for (const [rel, item] of sources) {
+      const prior = previous.get(rel);
+      if (item.entries || !prior?.entries) continue;
+      if (prior.path !== item.path) {
+        const roots = result.roots.map(root => path.resolve(root, rel));
+        if (roots.indexOf(prior.path) <= roots.indexOf(item.path)) continue;
+        if (!checks.has(prior.path)) {
+          checks.set(prior.path, fs.promises.stat(prior.path).then(
+            info => info.isFile(),
+            err => err.code !== 'ENOENT' && err.code !== 'ENOTDIR',
+          ));
+        }
+        if (!await checks.get(prior.path)) continue;
+      }
+      sources.set(rel, prior);
+    }
+    return sources;
   }
 
   async function reconcileBatch(batch) {
-    const byCwd = new Map(), reads = new Map(), bySources = new Map();
+    const byCwd = new Map(), reads = new Map(), bySources = new Map(), checks = new Map();
     for (const state of batch) {
       if (disposed || state.disposed) continue;
       try {
@@ -801,19 +831,16 @@ export function apply(ctx, rawConfig = {}) {
         safeWarn(`magpie-project-mcp: cannot scan project configuration (${err.code || err.name})`);
         return;
       }
-      for (const state of sessions) {
+      const retained = result.configError
+        ? await Promise.all(sessions.map(s => retainSources(result, s.sources, checks))) : null;
+      for (const [i, state] of sessions.entries()) {
         if (!current(state)) continue;
         releaseWatchers(state, result.dirs);
         state.configError = result.configError;
         try {
-          if (result.configError) {
-            // A torn file must not clear its own mounts or block the other formats.
-            const sources = new Map(result.sources);
-            for (const [rel, item] of sources) {
-              if (!item.entries && state.sources.has(rel)) sources.set(rel, state.sources.get(rel));
-            }
-            state.sources = sources;
-            reconcileOnce(state, readDesiredServers(sources));
+          if (retained) {
+            state.sources = retained[i];
+            reconcileOnce(state, readDesiredServers(state.sources));
           } else {
             state.sources = result.sources;
             const key = JSON.stringify([...result.sources.values()].map((item) => item.path));
@@ -1136,11 +1163,17 @@ export function apply(ctx, rawConfig = {}) {
     }
     const state = states.get(sid);
     if (state) {
+      let ready = state.ready;
       if (refresh) {
         const dir = currentDirectory(state.agent.session);
         // Reconcile the same working directory together, but retry only the selected pools.
         await requestScan([...states.values()].filter(s => s === state || (dir && s.startDir === dir)));
-      } else await state.ready;
+      } else await ready;
+      // A workspace change during the read supersedes this session’s snapshot.
+      while (!state.disposed && state.ready !== ready) {
+        ready = state.ready;
+        await ready;
+      }
       if (!state.disposed) return state;
     }
     const cwd = await resolveCwdForSession(sid, refresh);
@@ -1176,7 +1209,7 @@ export function apply(ctx, rawConfig = {}) {
           const refresh = url.searchParams.get('retryFailed') === '1';
           if (!sid) {
             if (refresh) await requestScan(states.values());
-            else if (scanTask) await scanTask;
+            else await scanTask;
           }
           const selected = sid
             ? [await withTimeoutReject(stateForSessionId(sid, refresh), 12000, 'session lookup timed out')]

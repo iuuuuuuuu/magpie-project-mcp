@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { buildServerInput, isMagpieHub, parseConfigText, redactSecretText, resolveOptions, summarizeTarget } from '../core.js';
+import {
+  buildServerInput, findConfigFiles, isMagpieHub, parseConfigText, redactSecretText, resolveOptions, summarizeTarget,
+} from '../core.js';
 
 test('Magpie stdio hubs match the original executable and subcommand without exposing the project', () => {
   const args = ['mcp', 'hub', 'codex~example-test'];
@@ -76,6 +80,33 @@ test('Codex reads only the MCP table including quoted names, headers and sub-tab
   assert.equal(off, null);
 });
 
+test('all JSON table forms keep disable-only entries for name precedence', () => {
+  const servers = { first: { disabled: true }, second: { enabled: false }, ['__proto__']: { disabled: true } };
+  for (const doc of [servers, { mcpServers: servers }, { servers }]) {
+    assert.deepEqual(parseConfigText(JSON.stringify(doc)), [
+      { rawKey: 'first', entry: servers.first },
+      { rawKey: 'second', entry: servers.second },
+      { rawKey: '__proto__', entry: servers.__proto__ },
+    ]);
+  }
+});
+
+test('bare JSON ignores unrelated settings and only accepts strict disable flags', () => {
+  const active = { command: 'node', disabled: 'true', enabled: 0 };
+  const rows = parseConfigText(JSON.stringify({
+    settings: { theme: 'dark' }, metadata: null, items: [],
+    on: { enabled: true }, notOff: { disabled: false },
+    stringOn: { disabled: 'true' }, stringOff: { enabled: 'false' },
+    numericOn: { disabled: 1 }, numericOff: { enabled: 0 }, missing: { enabled: null },
+    active,
+  }));
+  assert.deepEqual(rows, [{ rawKey: 'active', entry: active }]);
+  const resolve = entry => buildServerInput('active', entry, process.cwd(), resolveOptions(), 'active');
+  assert.equal(resolve(active).transport, 'stdio');
+  assert.equal(resolve({ ...active, disabled: true }), null);
+  assert.equal(resolve({ ...active, enabled: false }), null);
+});
+
 test('configuration table errors cannot masquerade as deleting all servers', () => {
   for (const text of ['null', '[]', '{"mcpServers":[]}', '{"servers":false}']) {
     assert.throws(() => parseConfigText(text));
@@ -83,4 +114,58 @@ test('configuration table errors cannot masquerade as deleting all servers', () 
   assert.throws(() => parseConfigText('mcp_servers = 5', 'config.toml'));
   assert.deepEqual(parseConfigText('{}'), []);
   assert.deepEqual(parseConfigText('[other]\nurl = "not-mcp"', 'config.toml'), []);
+});
+
+test('config discovery reports its Git-bounded roots and isolates inaccessible sources', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-project-core-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const child = path.join(root, 'sub');
+  fs.mkdirSync(path.join(root, '.git'));
+  fs.mkdirSync(path.join(root, '.agents'));
+  fs.mkdirSync(child);
+  const rels = ['.mcp.json', '.agents/mcp_config.json', 'other.json'];
+  for (const rel of rels) fs.writeFileSync(path.join(root, rel), '{}');
+
+  const stat = fs.promises.stat;
+  t.mock.method(fs.promises, 'stat', async (file, ...args) => {
+    if (file === path.join(child, '.mcp.json')) throw Object.assign(new Error(), { code: 'ELOOP', syscall: 'stat' });
+    if (file === path.join(child, '.agents')) throw Object.assign(new Error(), { code: 'EACCES' });
+    if (file === path.join(root, '.mcp.json') || file === path.join(root, '.agents')) {
+      assert.fail('an inaccessible nearer source must stop the search for that path');
+    }
+    return stat(file, ...args);
+  });
+  const watches = [];
+  const { files, dirs, roots } = await findConfigFiles(child, rels, true, (...entry) => watches.push(entry));
+  assert.deepEqual(roots, [child, root]);
+  assert.deepEqual(files, [
+    { rel: rels[0], path: path.join(child, rels[0]), dir: child, unreadable: true },
+    { rel: rels[1], path: path.join(child, rels[1]), dir: child, unreadable: true },
+    { rel: rels[2], path: path.join(root, rels[2]), dir: root },
+  ]);
+  assert.deepEqual([...dirs.keys()], [child, root]);
+  assert.deepEqual(watches, [...dirs]);
+  assert.deepEqual((await findConfigFiles(child, [], false)).roots, [child]);
+  assert.deepEqual((await findConfigFiles('', rels)).roots, []);
+});
+
+test('discovery still rejects failed boundaries, unavailable starting directories and programming errors', async (t) => {
+  const start = import.meta.dirname;
+  const stat = fs.promises.stat;
+  const denied = Object.assign(new Error('denied'), { code: 'EACCES' });
+  const bug = new TypeError('unexpected');
+  let blocked = path.join(start, '.git');
+  t.mock.method(fs.promises, 'stat', async (file, ...args) => {
+    if (file === blocked) throw denied;
+    if (file === path.join(start, '.mcp.json')) throw bug;
+    return stat(file, ...args);
+  });
+  await assert.rejects(findConfigFiles(start, []), denied);
+  blocked = start;
+  await assert.rejects(findConfigFiles(start, [], false), denied);
+  blocked = null;
+  await assert.rejects(findConfigFiles(start, ['.mcp.json'], false), bug);
+  await assert.rejects(findConfigFiles(start, ['fixtures/counter.mjs'], false, dir => {
+    if (dir !== start) throw denied;
+  }), denied);
 });
