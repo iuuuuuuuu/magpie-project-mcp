@@ -141,3 +141,87 @@ test('an output-only or task-only change replaces the checked contract before di
   assert.deepEqual(router.calls, ['lookup']);
   assert.equal(router.starts, 1);
 });
+
+test('a missing session registry defers replacements but still removes invalid registrations', async t => {
+  const dir = project(t);
+  const router = await httpRouter(t, { list(n) {
+    const type = n === 1 ? 'string' : 'integer';
+    const tools = [
+      { name: 'echo', inputSchema: { type: 'object', properties: { value: { type } } } },
+      { name: 'steady', inputSchema: { type: 'object' } },
+    ];
+    if (n === 1) tools.push({ name: 'lookup', inputSchema: { type: 'object' } });
+    return { result: { tools } };
+  } });
+  writeConfig(dir, { url: router.url });
+  const app = mount(t, [dir, dir], { rescanIntervalMs: 60000 });
+  assert.equal((await app.wait('connected')).sharedSubscribers, 2);
+  for (const { definitions } of app.agents) {
+    await definitions.get(loader).execute({ tools: ['lookup', 'echo', 'steady'] }, {});
+  }
+  const [{ ctx, definitions: tools }, peer] = app.agents;
+  const removed = tools.get(lookup), old = tools.get(echo), stable = tools.get(steady);
+  assert.equal(old.parameters.properties.value.type, 'string');
+  const get = ctx.get;
+  let during;
+  try {
+    ctx.get = name => name === 'tools' ? undefined : get(name);
+    const updated = await app.status('?sessionId=1&retryFailed=1');
+    assert.equal(updated.sessions[0].summary.loadedTools, 2);
+    assert.equal(peer.definitions.get(echo).parameters.properties.value.type, 'integer');
+    await assert.rejects(removed.execute({}, {}), /request not sent/);
+    await assert.rejects(old.execute({ value: 'obsolete' }, {}), /request not sent/);
+    assert.equal(tools.get(steady), stable);
+    assert.equal((await stable.execute({}, {})).content[0].text, 'steady');
+    assert.deepEqual(router.calls, ['steady']);
+    const [{ summary, servers: [server] }] = (await app.status('?sessionId=0')).sessions;
+    const [brief] = (await app.status('?sessionId=0&summary=1')).sessions;
+    during = {
+      registered: [tools.has(lookup), tools.has(echo)],
+      counts: [summary.loadedTools, brief.summary.loadedTools, server.loadedToolCount],
+      loaded: Object.fromEntries(server.tools.map(tool => [tool.rawName, tool.loaded])),
+    };
+  } finally { ctx.get = get; }
+
+  const [recovered] = (await app.status('?sessionId=0&retryFailed=1')).sessions;
+  assert.equal(recovered.summary.loadedTools, 2);
+  assert.equal(tools.has(lookup), false);
+  assert.equal(tools.get(steady), stable);
+  assert.equal(tools.get(echo).parameters.properties.value.type, 'integer');
+  assert.equal((await tools.get(echo).execute({ value: 42 }, {})).content[0].text, 'echo');
+  assert.deepEqual(router.calls, ['steady', 'echo']);
+  assert.equal(router.starts, 1);
+  assert.deepEqual(during, { registered: [false, false], counts: [1, 1, 1], loaded: { steady: true, echo: false } });
+});
+
+test('missing session tools never redirect a loader or an explicit selection to the host registry', async t => {
+  const dir = project(t);
+  const router = await httpRouter(t, { names: ['echo'] });
+  writeConfig(dir, { url: router.url });
+  const host = new Map();
+  const app = mount(t, [dir], { rescanIntervalMs: 60000 }, {
+    tools: { register(def) { host.set(def.name, def); return () => host.delete(def.name); } },
+  });
+  const [{ ctx, definitions }] = app.agents;
+  const get = ctx.get;
+  const missing = name => name === 'tools' ? undefined : get(name);
+  ctx.get = missing;
+  await app.wait('connected');
+  assert.deepEqual([...host.keys()], []);
+  assert.equal(definitions.size, 0);
+  ctx.get = get;
+  await app.status('?sessionId=0&retryFailed=1');
+  const load = definitions.get(loader);
+  ctx.get = missing;
+  await assert.rejects(load.execute({ tools: ['echo'] }, {}), /unavailable in this session/);
+  ctx.get = () => { throw new Error('registry loading'); };
+  await assert.rejects(load.execute({ tools: ['echo'] }, {}), /unavailable in this session/);
+  assert.deepEqual([...host.keys()], []);
+  assert.equal(definitions.has(echo), false);
+  ctx.get = get;
+  await load.execute({ tools: ['echo'] }, {});
+  assert.equal((await definitions.get(echo).execute({}, {})).content[0].text, 'echo');
+  assert.equal(router.starts, 1);
+  assert.deepEqual(router.calls, ['echo']);
+  assert.equal(host.size, 0);
+});

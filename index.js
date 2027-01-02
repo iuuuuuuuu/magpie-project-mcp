@@ -138,8 +138,13 @@ export function apply(ctx, rawConfig = {}) {
   const safeWarn = (msg) => { try { ctx.logger.warn(msg); } catch {} };
   const safeInfo = (msg) => { try { ctx.logger.info(msg); } catch {} };
 
+  // The calling context determines the registry layer. Never substitute the
+  // plugin context when a per-session service is temporarily unavailable.
   function getToolsSvc(state) {
-    return state?.agent?.ctx?.get('tools') || ctx.get('tools') || null;
+    try { return state.agent.ctx.get('tools'); } catch (err) {
+      safeWarn(`magpie-project-mcp: registry unavailable: ${redactSecretText(errText(err))}`);
+      return null;
+    }
   }
 
   function describeMaxLen() {
@@ -684,12 +689,20 @@ export function apply(ctx, rawConfig = {}) {
   function syncSessionEntry(state, entry) {
     if (state.disposed || entry.disposed) return;
     const { pool, loaderName } = entry;
-    entry.needsSync = true;
-    let toolsSvc;
-    try { toolsSvc = getToolsSvc(state); } catch (err) {
-      safeWarn(`magpie-project-mcp: registry unavailable: ${redactSecretText(errText(err))}`);
-      return;
+    // Existing disposers do not need a fresh registry lookup. Revoke stale
+    // definitions first, even when adding replacements must wait.
+    const want = loaderName ? entry.loadedToolNames : pool.tools;
+    if (loaderName) {
+      for (const rn of want) if (!pool.tools.has(rn)) want.delete(rn);
     }
+    for (const [rn, registration] of entry.registrations) {
+      if (want.has(rn) && pool.tools.get(rn) === registration.item) continue;
+      entry.registrations.delete(rn);
+      unregisterTool(state, registration.dispose, registration.item.name);
+    }
+
+    entry.needsSync = true;
+    const toolsSvc = getToolsSvc(state);
     if (!toolsSvc) return;
     entry.needsSync = false;
     function restore(item) {
@@ -702,15 +715,6 @@ export function apply(ctx, rawConfig = {}) {
       }
     }
     if (loaderName && !entry.loaderDispose) restore();
-    const want = loaderName ? entry.loadedToolNames : pool.tools;
-    if (loaderName) {
-      for (const rn of want) if (!pool.tools.has(rn)) want.delete(rn);
-    }
-    for (const [rn, registration] of entry.registrations) {
-      if (want.has(rn) && pool.tools.get(rn) === registration.item) continue;
-      entry.registrations.delete(rn);
-      unregisterTool(state, registration.dispose, registration.item.name);
-    }
     for (const rn of want.keys()) {
       if (!entry.registrations.has(rn)) restore(pool.tools.get(rn));
     }
