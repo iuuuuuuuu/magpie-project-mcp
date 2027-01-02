@@ -92,6 +92,85 @@ for (const [phase, notifyAt] of [['initial discovery', 1], ['manual refresh', 2]
   });
 }
 
+for (const paged of [false, true]) {
+  test(`duplicate tool names ${paged ? 'across pages' : 'in one page'} preserve the last catalog and private selections`, async t => {
+    const dir = project(t), cursors = [];
+    const tool = (name, description) => ({ name, description, inputSchema: { type: 'object' } });
+    const first = tool('echo', 'Original'), kept = tool('steady', 'Unchanged');
+    const duplicate = tool('echo', 'Ambiguous');
+    const router = await httpRouter(t, { list(n, params) {
+      cursors.push(params?.cursor);
+      if (n === 1) return { result: { tools: [first, kept] } };
+      if (n === 2) return paged
+        ? { result: { tools: [first], nextCursor: 'second' } }
+        : { result: { tools: [first, duplicate] } };
+      if (params?.cursor) return { result: { tools: [duplicate] } };
+      return { result: { tools: [tool('echo', 'Updated'), kept] } };
+    } });
+    writeConfig(dir, { url: router.url });
+    const app = mount(t, [dir, dir]);
+    assert.equal((await app.wait('connected')).sharedSubscribers, 2);
+    const [a, b] = app.agents.map(agent => agent.definitions);
+    await a.get(loader).execute({ tools: ['echo'] }, {});
+    await b.get(loader).execute({ tools: ['steady'] }, {});
+    const original = a.get(echo), retained = b.get(steady);
+    const before = await app.status();
+    const failed = await app.status('?retryFailed=1');
+    assert.deepEqual(cursors, paged ? [undefined, undefined, 'second'] : [undefined, undefined]);
+    assert.deepEqual(failed.sessions.map(s => s.summary.staleCatalogs), [1, 1]);
+    for (const [i, session] of failed.sessions.entries()) {
+      const [server] = session.servers;
+      assert.equal(server.catalogStale, true);
+      assert.equal(server.status, 'connected');
+      assert.deepEqual(server.tools, before.sessions[i].servers[0].tools);
+    }
+    assert.equal(a.get(echo), original);
+    assert.equal(b.get(steady), retained);
+    assert.match(a.get(loader).guidance.text(), /echo: Original/);
+
+    const recovered = await app.status('?retryFailed=1');
+    assert.deepEqual(recovered.sessions.map(s => s.summary.staleCatalogs ?? 0), [0, 0]);
+    assert.deepEqual(recovered.sessions.map(s => s.summary.loadedTools), [1, 1]);
+    assert.equal(a.get(echo).description, 'Updated');
+    assert.equal(b.get(steady), retained);
+    assert.equal(a.has(steady) || b.has(echo), false);
+    assert.match(b.get(loader).guidance.text(), /echo: Updated/);
+    assert.equal(router.starts, 1);
+    assert.equal(router.lists, paged ? 4 : 3);
+    assert.deepEqual(router.calls, []);
+  });
+}
+
+test('eager registration exposes a server tool named load_tools as a business tool', async t => {
+  const dir = project(t);
+  const router = await httpRouter(t, { names: ['load_tools', 'echo'] });
+  writeConfig(dir, { url: router.url });
+  const app = mount(t, [dir], { defaultToolLoading: 'eager' });
+  const server = await app.wait('connected');
+  assert.deepEqual(server.tools.map(tool => tool.rawName), ['echo', 'load_tools']);
+  assert.equal(server.loadedToolCount, 2);
+  const result = await app.agents[0].definitions.get(loader).execute({}, {});
+  assert.equal(result.content[0].text, 'load_tools');
+  assert.deepEqual(router.calls, ['load_tools']);
+});
+
+test('on-demand registration reserves load_tools for the local loader without calling the server tool', async t => {
+  const dir = project(t);
+  const router = await httpRouter(t, { names: ['load_tools', 'echo'] });
+  writeConfig(dir, { url: router.url });
+  const app = mount(t, [dir]);
+  const server = await app.wait('connected');
+  const tools = app.agents[0].definitions;
+  assert.deepEqual(server.tools.map(tool => tool.rawName), ['echo']);
+  assert.deepEqual([...tools.keys()], [loader]);
+  const load = tools.get(loader);
+  await assert.rejects(load.execute({ tools: ['load_tools'] }, {}), /does not offer/);
+  await load.execute({ tools: ['echo'] }, {});
+  assert.equal(tools.get(loader), load);
+  assert.ok(tools.has(echo));
+  assert.deepEqual(router.calls, []);
+});
+
 test('a process closing mid-refresh leaves a stale catalog until the next complete list', async t => {
   const { app, events, registries } = setup(t, 'eager', 'exit-during-refresh');
   await app.wait('connected');
@@ -251,4 +330,47 @@ test('missing session tools never redirect a loader or an explicit selection to 
   assert.equal(router.starts, 1);
   assert.deepEqual(router.calls, ['echo']);
   assert.equal(host.size, 0);
+});
+
+test('a repeated page with the same cursor cannot withdraw tools, but new pages can reuse a cursor', async t => {
+  const dir = project(t), cursors = [];
+  const page = (names, nextCursor) => ({
+    result: { nextCursor, tools: names.map(name => ({ name, inputSchema: { type: 'object' } })) },
+  });
+  const pages = [
+    page(['echo', 'steady']),
+    // A router ignoring the cursor repeats the first page indefinitely.
+    page(['echo'], 'more'), page(['echo'], 'more'),
+    // The walk can stall after the first page, even with no duplicate names.
+    page(['echo'], 'next'), page([], 'more'), page([], 'more'),
+    // The same cursor is fine when the next page makes progress.
+    page(['echo'], 'more'), page(['steady'], 'more'), page(['extra']),
+  ];
+  const router = await httpRouter(t, { list(n, params) {
+    cursors.push(params?.cursor);
+    return pages[n - 1];
+  } });
+  writeConfig(dir, { url: router.url });
+  const app = mount(t, [dir, dir]);
+  await app.wait('connected');
+  const [a, b] = app.agents.map(agent => agent.definitions);
+  await a.get(loader).execute({ tools: ['echo'] }, {});
+  await b.get(loader).execute({ tools: ['steady'] }, {});
+  const first = a.get(echo), second = b.get(steady);
+  const refresh = () => app.status('?retryFailed=1');
+  for (const expected of [3, 6]) {
+    const { sessions } = await refresh();
+    assert.equal(router.lists, expected);
+    assert.deepEqual(sessions.map(s => [s.summary.totalTools, s.summary.loadedTools, s.summary.staleCatalogs]),
+      [[2, 1, 1], [2, 1, 1]]);
+    assert.equal(a.get(echo), first);
+    assert.equal(b.get(steady), second);
+  }
+  const restored = await refresh();
+  assert.deepEqual(restored.sessions.map(s => [s.summary.totalTools, s.summary.loadedTools, s.summary.staleCatalogs ?? 0]),
+    [[3, 1, 0], [3, 1, 0]]);
+  assert.deepEqual(cursors, [undefined, undefined, 'more', undefined, 'next', 'more', undefined, 'more', 'more']);
+  assert.equal(router.starts, 1);
+  assert.equal((await second.execute({}, {})).content[0].text, 'steady');
+  assert.deepEqual(router.calls, ['steady']);
 });

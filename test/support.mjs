@@ -73,7 +73,16 @@ function session(id, cwd, effect, onScan = () => {}) {
 export function mount(t, dirs, options = {}, extraServices = {}) {
   const cleanups = [], events = {}, warnings = [];
   let route, scans = 0;
-  const effect = (fn) => cleanups.push(fn());
+  const effect = (fn) => {
+    let cleanup = fn();
+    const dispose = () => {
+      const release = cleanup;
+      cleanup = null;
+      release?.();
+    };
+    cleanups.push(dispose);
+    return dispose;
+  };
   const agents = dirs.map((cwd, i) => session(String(i), cwd, effect, () => { scans++; }));
   const services = {
     agents: { list: () => agents },

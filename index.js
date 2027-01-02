@@ -112,8 +112,34 @@ function getSdk() {
     if (!mod.Client || !mod.StreamableHTTPClientTransport || !stdioMod?.StdioClientTransport) {
       throw new Error('MCP SDK exports missing Client / StreamableHTTPClientTransport / StdioClientTransport');
     }
+    // SDK 2.2 treats a repeated page with an unchanged cursor as a successful
+    // end of the list. Inspect the public request result before aggregation
+    // hides the stall; the SDK still handles paging, filtering and caching.
+    class CatalogClient extends mod.Client {
+      #previousTools;
+
+      request(message, ...args) {
+        const reply = super.request(message, ...args);
+        if (message.method !== 'tools/list') return reply;
+        return reply.then(page => {
+          const cursor = message.params?.cursor;
+          if (cursor !== undefined && cursor === page.nextCursor && isDeepStrictEqual(page.tools, this.#previousTools)) {
+            throw new Error('MCP tool list pagination stalled');
+          }
+          this.#previousTools = page.tools;
+          return page;
+        });
+      }
+
+      // Each connection has at most one walk in progress. Do not retain the
+      // page after a failed walk or compare it with a subsequent refresh.
+      async listTools(...args) {
+        try { return await super.listTools(...args); }
+        finally { this.#previousTools = undefined; }
+      }
+    }
     return {
-      Client: mod.Client,
+      Client: CatalogClient,
       ProtocolError: mod.ProtocolError,
       SdkErrorCode: mod.SdkErrorCode,
       SdkHttpError: mod.SdkHttpError,
@@ -195,6 +221,7 @@ export function apply(ctx, rawConfig = {}) {
       key,
       serverName,
       resolved,
+      loaderName: resolved.toolLoading === 'eager' ? null : publicToolName(serverName, 'load_tools'),
       meta: { ...meta, transport: resolved.transport, toolLoading: resolved.toolLoading },
       client: null,
       transport: null,
@@ -317,16 +344,22 @@ export function apply(ctx, rawConfig = {}) {
 
   function buildToolMap(pool, rawTools) {
     const map = new Map();
+    const publicNames = new Set();
     const { enabledTools, disabledTools } = pool.resolved;
     const enabled = enabledTools && new Set(enabledTools);
     const disabled = new Set(disabledTools);
     let changed = false;
     for (const tool of rawTools) {
       const rawName = tool.name;
-      if (!rawName || rawName === 'load_tools' || disabled.has(rawName) || (enabled && !enabled.has(rawName))) continue;
+      if (!rawName || disabled.has(rawName) || (enabled && !enabled.has(rawName))) continue;
       const previous = pool.tools.get(rawName);
+      const name = previous?.name ?? publicToolName(pool.serverName, rawName);
+      if (name === pool.loaderName) continue;
+      // Reject the complete candidate before replacing any session’s selection.
+      if (publicNames.has(name)) throw new Error(`Duplicate MCP tool name: ${name}`);
+      publicNames.add(name);
       const item = {
-        name: previous?.name ?? publicToolName(pool.serverName, rawName),
+        name,
         rawName,
         description: tool.description ?? '',
         inputSchema: tool.inputSchema,
@@ -697,7 +730,8 @@ export function apply(ctx, rawConfig = {}) {
     const name = item?.name ?? entry.loaderName;
     if (!state.nameOwners.has(name)) return false;
     if (!state.conflicts.has(entry)) state.conflicts.set(entry, new Map());
-    state.conflicts.get(entry).set(name, item?.rawName ?? 'load_tools');
+    // A loader has no raw name. Eager servers may offer a real load_tools.
+    state.conflicts.get(entry).set(name, item?.rawName ?? null);
     return true;
   }
 
@@ -707,6 +741,12 @@ export function apply(ctx, rawConfig = {}) {
       call: (args, exec) => poolCall(entry, item, args, exec),
     }) : makeLoaderTool(state, entry);
     const dispose = toolsSvc.register(definition);
+    // The host emits tools/change synchronously, before returning the disposer.
+    // The session may have left or switched projects inside that notification.
+    if (entry.disposed) {
+      dispose();
+      return;
+    }
     state.nameOwners.set(definition.name, entry);
     if (item) entry.registrations.set(item.rawName, { item, dispose });
     else entry.loaderDispose = dispose;
@@ -739,7 +779,7 @@ export function apply(ctx, rawConfig = {}) {
     if (!toolsSvc) return;
     entry.needsSync = false;
     function restore(item) {
-      if (recordNameConflict(state, entry, item)) return;
+      if (entry.disposed || recordNameConflict(state, entry, item)) return;
       try {
         registerTool(state, entry, toolsSvc, item);
       } catch (err) {
@@ -760,7 +800,7 @@ export function apply(ctx, rawConfig = {}) {
       let released = false;
       for (const [name, raw] of names) {
         const owner = state.nameOwners.get(name);
-        if (owner === entry || (raw !== 'load_tools' && !entry.pool.tools.has(raw))) names.delete(name);
+        if (owner === entry || (raw !== null && !entry.pool.tools.has(raw))) names.delete(name);
         else if (!owner) {
           names.delete(name);
           released = true;
@@ -820,15 +860,25 @@ export function apply(ctx, rawConfig = {}) {
     for (const item of pending) {
       try {
         registerTool(state, entry, toolsSvc, item);
-        entry.loadedToolNames.add(item.rawName);
-        loaded.push(item.name);
+        loaded.push(item);
+        checkLoader();
       } catch (err) {
+        // A host rejection rolls back this batch, not an earlier selection.
+        // A synchronous exit may already have removed part of the batch.
+        for (const added of loaded.reverse()) {
+          const registration = entry.registrations.get(added.rawName);
+          if (registration?.item !== added) continue;
+          entry.registrations.delete(added.rawName);
+          unregisterTool(state, registration.dispose, added.name);
+        }
+        checkLoader();
         throw new Error(`Could not load tool ${item.name}: ${redactSecretText(errText(err))}`);
       }
     }
+    for (const item of loaded) entry.loadedToolNames.add(item.rawName);
     pool.lastUsedAt = Date.now();
     return [
-      ...(loaded.length > 0 ? [`Loaded: ${loaded.join(', ')}.`] : []),
+      ...(loaded.length > 0 ? [`Loaded: ${loaded.map(item => item.name).join(', ')}.`] : []),
       ...(present.length > 0 ? [`Already loaded: ${present.join(', ')}.`] : []),
     ].join('\n');
   }
@@ -838,6 +888,7 @@ export function apply(ctx, rawConfig = {}) {
   // ---------------------------------------------------------------------------
 
   function detachSessionEntry(state, name, entry) {
+    if (entry.disposed) return;
     entry.disposed = true;
     state.conflicts.delete(entry);
     if (entry.loaderDispose) {
@@ -1201,6 +1252,7 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   function reconcileOnce(state, { desired, invalid }) {
+    const visit = state.ready;
     // Read-only after parsing; disposing one subscriber must not mutate the shared map.
     state.invalid = invalid;
 
@@ -1214,6 +1266,7 @@ export function apply(ctx, rawConfig = {}) {
 
     // Attach new servers to the project's shared pool (creating the pool if needed).
     for (const [name, d] of desired) {
+      if (state.disposed || state.ready !== visit) return;
       let entry = state.servers.get(name);
       if (!entry) {
         let pool = pools.get(d.key);
@@ -1228,7 +1281,7 @@ export function apply(ctx, rawConfig = {}) {
           pool,
           meta: { ...d.meta, transport: d.resolved.transport, toolLoading: d.resolved.toolLoading },
           loadedToolNames: new Set(),
-          loaderName: pool.meta.toolLoading === 'eager' ? null : publicToolName(name, 'load_tools'),
+          loaderName: pool.loaderName,
           loaderDispose: null,
           registrations: new Map(),
           disposed: false,
@@ -1236,6 +1289,7 @@ export function apply(ctx, rawConfig = {}) {
         state.servers.set(name, entry);
         // Register loader immediately so the entry point is present even before first connect finishes.
         syncSessionEntry(state, entry);
+        if (entry.disposed) return;
         if (newPool) startBackgroundConnect(pool);
         safeInfo(`magpie-project-mcp: session ${state.id} subscribed to shared pool ${name} (now ${pool.subscribers.size} subscriber(s))`);
       } else if (entry.needsSync) {
@@ -1593,7 +1647,7 @@ export function apply(ctx, rawConfig = {}) {
     };
     states.set(id, state);
 
-    agent.ctx.effect(() => () => cleanupAgent(state), 'magpie-project-mcp:session');
+    state.releaseSession = agent.ctx.effect(() => () => cleanupAgent(state), 'magpie-project-mcp:session');
     state.ready = requestScan([state]);
     return state.ready;
   }
@@ -1601,6 +1655,7 @@ export function apply(ctx, rawConfig = {}) {
   function cleanupAgent(state) {
     if (state.disposed) return;
     state.disposed = true;
+    state.releaseSession();
     pendingAgents.delete(state);
     releaseWatchers(state);
     for (const [name, entry] of [...state.servers]) detachSessionEntry(state, name, entry);

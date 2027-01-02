@@ -243,3 +243,34 @@ test('recovery from a registry failure cannot leave a loaded tool marked as conf
   await app.agents[0].definitions.get(publicName).execute({}, {});
   assert.deepEqual([hub.calls, repo.calls], [[], [rawNames.hub__repo]]);
 });
+
+test('eager load_tools can withdraw its conflict and take over as a business tool', async t => {
+  const dir = project(t);
+  const name = 'mcp__hub__repo__load_tools';
+  const offered = ['repo__load_tools'], waiting = ['extra'];
+  const hub = await httpRouter(t, { names: offered });
+  const repo = await httpRouter(t, { names: waiting });
+  writeServers(dir, { hub: { url: hub.url }, hub__repo: { url: repo.url } });
+  const app = mount(t, [dir], { defaultToolLoading: 'eager', rescanIntervalMs: 60000 });
+  await until(async () => (await app.status()).connections.connected === 2, 'both eager servers');
+  const tools = app.agents[0].definitions, original = tools.get(name);
+  const refresh = async () => (await app.status('?retryFailed=1')).sessions[0];
+  waiting.push('load_tools');
+  const clash = await refresh();
+  assert.deepEqual(clash.servers.find(s => s.serverName === 'hub__repo').nameConflicts, [name]);
+  assert.equal(clash.summary.loadedTools, 2);
+  assert.equal(tools.get(name), original);
+  waiting.pop();
+  assert.equal((await refresh()).summary.nameConflicts ?? 0, 0);
+  assert.equal(tools.get(name), original);
+  waiting.push('load_tools');
+  assert.equal((await refresh()).summary.nameConflicts, 1);
+  offered.pop();
+  const handoff = await refresh();
+  assert.equal(handoff.summary.nameConflicts ?? 0, 0);
+  assert.equal(handoff.summary.loadedTools, 2);
+  assert.notEqual(tools.get(name), original);
+  await assert.rejects(original.execute({}, {}), /request not sent/);
+  assert.equal((await tools.get(name).execute({}, {})).content[0].text, 'load_tools');
+  assert.deepEqual([hub.calls, repo.calls], [[], ['load_tools']]);
+});
