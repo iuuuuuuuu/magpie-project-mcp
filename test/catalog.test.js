@@ -92,6 +92,27 @@ for (const [phase, notifyAt] of [['initial discovery', 1], ['manual refresh', 2]
   });
 }
 
+test('a process closing mid-refresh leaves a stale catalog until the next complete list', async t => {
+  const { app, events, registries } = setup(t, 'eager', 'exit-during-refresh');
+  await app.wait('connected');
+  const registered = registries.map(tools => tools.get(steady));
+  const offline = await app.status('?retryFailed=1');
+  const summaries = await app.status('?summary=1');
+  const recovered = await app.wait('connected');
+  assert.deepEqual(events(), ['start', 'list', 'list', 'start', 'list']);
+  assert.equal(recovered.catalogStale ?? false, false);
+  assert.equal((await app.status('?summary=1')).sessions.some(s => s.summary.staleCatalogs), false);
+  for (const [i, session] of offline.sessions.entries()) {
+    const [server] = session.servers;
+    assert.equal(server.status, 'reconnecting');
+    assert.equal(server.toolCount, 3);
+    assert.equal(server.catalogStale, true);
+    assert.equal(session.summary.staleCatalogs, 1);
+    assert.equal(summaries.sessions[i].summary.staleCatalogs, 1);
+    assert.equal(registries[i].get(steady), registered[i]);
+  }
+});
+
 test('a burst that invalidates a whole refresh gets a bounded trailing read', async (t) => {
   const { app, events, registries } = setup(t, 'eager', 'burst');
   await app.wait('connected');

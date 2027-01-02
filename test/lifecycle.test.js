@@ -152,3 +152,45 @@ test('a cancelled loader returns its reason while another session is still waiti
     assert.equal(router.starts, 1);
     assert.equal(router.lists, 1);
   });
+
+test('disposing the last subscriber during wake reports that the request was not sent',
+  { timeout: 25000 }, async t => {
+    const dir = project(t);
+    const waking = Promise.withResolvers(), release = Promise.withResolvers();
+    const router = await httpRouter(t, {
+      async list(n) {
+        if (n === 2) {
+          waking.resolve();
+          await release.promise;
+        }
+        return { result: { tools: [{ name: 'increment', inputSchema: { type: 'object' } }] } };
+      },
+    });
+    t.after(() => release.resolve());
+    writeConfig(dir, { url: router.url });
+    const app = mount(t, [dir], { idleReleaseMs: 10000, rescanIntervalMs: 1000 });
+    await app.wait('connected');
+    const tools = app.agents[0].definitions;
+    await tools.get(loader).execute({ tools: ['increment'] }, {});
+    const tool = tools.get(increment);
+    await until(async () => (await app.server()).status === 'sleeping', 'idle release', 15000);
+
+    const caller = new AbortController();
+    const reason = new Error('No longer needed');
+    const calls = Promise.allSettled([tool.execute({}, {}), tool.execute({}, { signal: caller.signal })]);
+    await waking.promise;
+    caller.abort(reason);
+    app.dispose(0);
+    release.resolve();
+    const [revoked, cancelled] = await calls;
+    await until(() => app.released.size, 'pool release');
+    assert.equal((await app.status()).pools, 0);
+    assert.equal(router.starts, 2);
+    assert.equal(router.lists, 2);
+    assert.deepEqual(router.calls, []);
+    assert.equal(cancelled.status, 'rejected');
+    assert.equal(cancelled.reason, reason);
+    assert.equal(revoked.status, 'rejected');
+    assert.match(revoked.reason.message, /request not sent/i);
+    assert.doesNotMatch(revoked.reason.message, /outcome unknown/i);
+  });

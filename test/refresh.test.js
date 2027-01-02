@@ -5,6 +5,17 @@ import { httpRouter, mount, project, until, writeConfig } from './support.mjs';
 const loader = 'mcp__example__load_tools';
 const page = (name, nextCursor) => ({ result: { tools: [{ name, inputSchema: { type: 'object' } }], nextCursor } });
 
+async function catalogSnapshot(app, query) {
+  const { servers: [server], summary } = (await app.status(query)).sessions[0];
+  const header = (await app.status('?summary=1')).sessions[0].summary;
+  return {
+    tools: server.tools.map(tool => tool.rawName),
+    catalogStale: server.catalogStale ?? false,
+    staleCatalogs: summary.staleCatalogs ?? 0,
+    headerStaleCatalogs: header.staleCatalogs ?? 0,
+  };
+}
+
 test('a failed second page keeps both shared catalogs and private registrations until recovery', async (t) => {
   const dir = project(t);
   const cursors = [];
@@ -87,7 +98,7 @@ test('HTTP session expiry during tools/list reconnects without calling a busines
   writeConfig(dir, { url: router.url });
   const app = mount(t, [dir]);
   assert.equal((await app.wait('connected')).tools[0].rawName, 'original');
-  await app.status('?retryFailed=1');
+  const expired = await catalogSnapshot(app, '?retryFailed=1');
   assert.ok(router.lists >= 2);
   await until(() => router.starts >= 2, 'a new HTTP session after the catalog 404');
   const connected = await app.wait('connected');
@@ -96,6 +107,35 @@ test('HTTP session expiry during tools/list reconnects without calling a busines
   assert.equal(router.starts, 2);
   assert.equal(router.lists, 3);
   assert.deepEqual(router.calls, []);
+  assert.deepEqual([expired, await catalogSnapshot(app)], [
+    { tools: ['original'], catalogStale: true, staleCatalogs: 1, headerStaleCatalogs: 1 },
+    { tools: ['recovered'], catalogStale: false, staleCatalogs: 0, headerStaleCatalogs: 0 },
+  ]);
+});
+
+test('a still-registered tool preserves the wake failure without replaying a request', async t => {
+  const dir = project(t);
+  const router = await httpRouter(t, { list(n) {
+    if (n === 2) return { status: 404 };
+    if (n === 3) return { error: { code: -32603, message: 'catalog unavailable on replacement' } };
+    return page('increment');
+  } });
+  writeConfig(dir, { url: router.url });
+  const app = mount(t, [dir], { defaultToolLoading: 'eager', rescanIntervalMs: 60000 });
+  await app.wait('connected');
+  const current = () => app.agents[0].definitions.get('mcp__example__increment');
+  const tool = current();
+  await app.status('?retryFailed=1');
+  await assert.rejects(tool.execute({}, {}), /catalog unavailable on replacement/);
+  assert.equal(current(), tool);
+  assert.deepEqual(router.calls, []);
+  assert.equal((await app.server()).catalogStale, true);
+  assert.equal((await tool.execute({}, {})).content[0].text, 'increment');
+  assert.equal(current(), tool);
+  assert.equal((await app.server()).catalogStale, undefined);
+  assert.deepEqual(router.calls, ['increment']);
+  assert.equal(router.starts, 3);
+  assert.equal(router.lists, 4);
 });
 
 for (const failure of ['drop', '404']) {
@@ -160,8 +200,9 @@ for (const operation of ['tools/list', 'tools/call']) {
     const app = mount(t, [dir], { defaultToolLoading: 'eager', rescanIntervalMs: 60000 });
     await app.wait('connected');
     await new Promise(resolve => router.http.close(resolve));
+    let refused;
     if (operation === 'tools/list') {
-      await app.status('?retryFailed=1');
+      refused = await catalogSnapshot(app, '?retryFailed=1');
     } else {
       const tool = app.agents[0].definitions.get('mcp__example__increment');
       await assert.rejects(tool.execute({}, {}), /outcome unknown/);
@@ -174,10 +215,17 @@ for (const operation of ['tools/list', 'tools/call']) {
     }, 'retry scheduled after the old transport closes');
     assert.equal(offline.status, 'reconnecting');
     assert.ok(offline.nextRetryAtMs > 0);
+    assert.equal(offline.catalogStale ?? false, operation === 'tools/list');
     await new Promise((resolve, reject) => router.http.once('error', reject).listen(port, '127.0.0.1', resolve));
     await app.wait('connected');
     assert.equal(router.starts, 2);
     assert.equal(router.lists, 2);
     assert.deepEqual(router.calls, []);
+    if (operation === 'tools/list') {
+      assert.deepEqual([refused, await catalogSnapshot(app)], [
+        { tools: ['increment'], catalogStale: true, staleCatalogs: 1, headerStaleCatalogs: 1 },
+        { tools: ['increment'], catalogStale: false, staleCatalogs: 0, headerStaleCatalogs: 0 },
+      ]);
+    }
   });
 }

@@ -31,6 +31,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === 'tools/list') {
     record('list');
     lists++;
+    if (mode === 'exit-during-refresh' && lists === 2) process.exit(0);
     if (mode === 'feedback') {
       record('at:' + Date.now());
       send({ id, result: catalog(lists === 4) });

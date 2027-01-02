@@ -481,6 +481,9 @@ export function apply(ctx, rawConfig = {}) {
 
   function handlePoolLost(pool, reason, clientRef, failure) {
     if (pool.retired || disposed || pool.status !== 'connected' || pool.client !== clientRef) return;
+    // The transport can close before the pending list rejects. Preserve the
+    // warning across retries until a complete catalog has been published.
+    if (pool.refreshing) pool.catalogStale = true;
     pool.status = 'reconnecting';
     pool.error = reason;
     pool.lastAutoRetryAt = Date.now();
@@ -590,10 +593,15 @@ export function apply(ctx, rawConfig = {}) {
     pool.inFlight++;
     pool.lastUsedAt = Date.now();
     try {
-      const client = await waitForPool(pool, signal);
-      signal?.throwIfAborted();
-      // Waking can replace this contract or detach its session before dispatch.
-      checkRegistration(entry, item);
+      let client;
+      try {
+        client = await waitForPool(pool, signal);
+      } finally {
+        // The last unsubscribe can itself abort the wake. Honor caller
+        // cancellation first, then report revocation before a startup error.
+        signal?.throwIfAborted();
+        checkRegistration(entry, item);
+      }
       if (pool.client !== client || pool.status !== 'connected') {
         throw new Error(`MCP server ${pool.serverName} disconnected before dispatch; request not sent.`);
       }
